@@ -157,16 +157,22 @@ final class WhisperEncoder: Module {
 
 // MARK: - Decoder
 
-/// Per-layer KV cache: self-attn caches grow with each new token; cross-attn
-/// caches are computed once per chunk and reused for every subsequent step.
+/// Per-layer KV cache: self-attn K/V live in a preallocated
+/// `[B, H, maxTargetPositions, dK]` buffer with `selfLen` valid positions
+/// (appended via slice assignment instead of per-step concatenation);
+/// cross-attn caches are computed once per chunk and reused for every
+/// subsequent step.
 struct WhisperLayerCache {
     var selfKeys: MLXArray? = nil
     var selfValues: MLXArray? = nil
+    var selfLen: Int = 0
     var crossKeys: MLXArray? = nil
     var crossValues: MLXArray? = nil
 }
 
 final class WhisperDecoderLayer: Module {
+    let maxTargetPositions: Int
+
     @ModuleInfo(key: "self_attn") var selfAttn: WhisperAttention
     @ModuleInfo(key: "self_attn_layer_norm") var selfAttnLayerNorm: LayerNorm
     @ModuleInfo(key: "encoder_attn") var encoderAttn: WhisperAttention
@@ -177,6 +183,7 @@ final class WhisperDecoderLayer: Module {
 
     init(config: WhisperConfig) {
         let d = config.dModel
+        self.maxTargetPositions = config.maxTargetPositions
         self._selfAttn.wrappedValue = WhisperAttention(
             embedDim: d,
             numHeads: config.decoderAttentionHeads
@@ -200,16 +207,47 @@ final class WhisperDecoderLayer: Module {
     ) -> MLXArray {
         var residual = x
         var h = selfAttnLayerNorm(x)
-        let (selfOut, newSelfK, newSelfV) = selfAttn(
-            h,
-            keyValueInput: h,
-            cachedKeys: cache.selfKeys,
-            cachedValues: cache.selfValues,
+
+        // Self-attention with a preallocated KV buffer: append the new K/V via
+        // slice assignment and attend over the valid prefix, avoiding a full
+        // cache concatenation (and copy) on every decode step.
+        let B = h.shape[0]
+        let Tq = h.shape[1]
+        let H = selfAttn.numHeads
+        let dK = selfAttn.headDim
+        let q = selfAttn.qProj(h).reshaped([B, Tq, H, dK]).transposed(0, 2, 1, 3)
+        let newK = selfAttn.kProj(h).reshaped([B, Tq, H, dK]).transposed(0, 2, 1, 3)
+        let newV = selfAttn.vProj(h).reshaped([B, Tq, H, dK]).transposed(0, 2, 1, 3)
+
+        let start = cache.selfLen
+        let end = start + Tq
+        if cache.selfKeys == nil {
+            cache.selfKeys = MLXArray.zeros([B, H, maxTargetPositions, dK], dtype: newK.dtype)
+            cache.selfValues = MLXArray.zeros([B, H, maxTargetPositions, dK], dtype: newV.dtype)
+        } else if cache.selfKeys!.shape[2] < end {
+            // Not reached in practice (maxTokens is clamped to
+            // maxTargetPositions), but grow instead of corrupting state.
+            let capacity = max(cache.selfKeys!.shape[2] * 2, end)
+            let grownK = MLXArray.zeros([B, H, capacity, dK], dtype: newK.dtype)
+            let grownV = MLXArray.zeros([B, H, capacity, dK], dtype: newV.dtype)
+            grownK[0..., 0..., 0..<start, 0...] = cache.selfKeys![0..., 0..., 0..<start, 0...]
+            grownV[0..., 0..., 0..<start, 0...] = cache.selfValues![0..., 0..., 0..<start, 0...]
+            cache.selfKeys = grownK
+            cache.selfValues = grownV
+        }
+        cache.selfKeys![0..., 0..., start..<end, 0...] = newK
+        cache.selfValues![0..., 0..., start..<end, 0...] = newV
+        cache.selfLen = end
+
+        let selfOut = MLXFast.scaledDotProductAttention(
+            queries: q,
+            keys: cache.selfKeys![0..., 0..., 0..<end, 0...],
+            values: cache.selfValues![0..., 0..., 0..<end, 0...],
+            scale: selfAttn.scaling,
             mask: selfMask
         )
-        cache.selfKeys = newSelfK
-        cache.selfValues = newSelfV
-        h = residual + selfOut
+        let selfMerged = selfOut.transposed(0, 2, 1, 3).reshaped([B, Tq, selfAttn.embedDim])
+        h = residual + selfAttn.outProj(selfMerged)
 
         residual = h
         h = encoderAttnLayerNorm(h)

@@ -1,7 +1,7 @@
 import Foundation
 import MLX
 import Testing
-import Darwin
+@preconcurrency import Darwin
 
 @testable import MLXAudioCore
 @testable import MLXAudioSTT

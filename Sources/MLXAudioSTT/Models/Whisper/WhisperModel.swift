@@ -3,6 +3,7 @@ import HuggingFace
 import MLX
 import MLXNN
 import MLXAudioCore
+import MLXLMCommon
 
 public final class WhisperModel: Module, STTGenerationModel {
     public let config: WhisperConfig
@@ -195,8 +196,16 @@ public final class WhisperModel: Module, STTGenerationModel {
         let encoderHidden = model.encoder(features)
 
         var caches = (0..<config.decoderLayers).map { _ in WhisperLayerCache() }
+        // Official Whisper behaviour: when no language is requested, detect it
+        // by running the decoder on [SOT] alone and taking the argmax over the
+        // language tokens. Without a language token in the prompt the model
+        // drifts into arbitrary scripts on some inputs.
+        var promptLanguage = generationParameters.language
+        if promptLanguage == nil, tokenizer.isMultilingual {
+            promptLanguage = detectLanguage(encoderHidden: encoderHidden)
+        }
         let promptIds = tokenizer.buildPromptTokens(
-            language: generationParameters.language,
+            language: promptLanguage,
             task: "transcribe"
         )
 
@@ -281,6 +290,27 @@ public final class WhisperModel: Module, STTGenerationModel {
         return (text, promptIds.count, generated.count, language)
     }
 
+    /// Official Whisper-style language detection: run the decoder on `[SOT]`
+    /// alone and take the argmax over the language token logits.
+    private func detectLanguage(encoderHidden: MLXArray) -> String? {
+        guard let tokenizer, tokenizer.isMultilingual, !tokenizer.languageToId.isEmpty else {
+            return nil
+        }
+        var caches = (0..<config.decoderLayers).map { _ in WhisperLayerCache() }
+        let sot = MLXArray([Int32(tokenizer.startOfTranscriptId)]).expandedDimensions(axis: 0)
+        let hidden = model.decoder(
+            tokens: sot,
+            startPosition: 0,
+            encoderHidden: encoderHidden,
+            caches: &caches
+        )
+        let logits = model.decoder.projectToVocab(hidden[0, -1]).squeezed()
+        let entries = tokenizer.languageToId.sorted { $0.value < $1.value }
+        let langIds = MLXArray(entries.map { Int32($0.value) })
+        let best = logits.take(langIds).argMax().item(Int.self)
+        return entries[best].key
+    }
+
     private func sample(_ logits: MLXArray, temperature: Float) -> Int {
         let logits1D = logits.ndim > 1 ? logits.squeezed() : logits
         if temperature <= 0 {
@@ -351,8 +381,13 @@ public final class WhisperModel: Module, STTGenerationModel {
             }
 
             var newValue = value
-            if (key == "model.encoder.conv1.weight" || key == "model.encoder.conv2.weight"), newValue.ndim == 3 {
-                // PyTorch Conv1d: [out, in, kernel] -> MLX Conv1d: [out, kernel, in]
+            // PyTorch Conv1d [out, in, kernel] -> MLX Conv1d [out, kernel, in].
+            // Only transpose when the kernel dim is last — re-saved MLX
+            // checkpoints (e.g. from tools/whisper-export) already carry the
+            // MLX layout and must pass through untouched (idempotency).
+            if (key == "model.encoder.conv1.weight" || key == "model.encoder.conv2.weight"),
+                newValue.ndim == 3, newValue.shape[2] == 3, newValue.shape[1] != 3
+            {
                 newValue = newValue.transposed(0, 2, 1)
             }
             sanitized[key] = newValue
@@ -496,19 +531,10 @@ public final class WhisperModel: Module, STTGenerationModel {
         }
 
         let model = WhisperModel(config: config, generationConfig: generationConfig)
-        if let quantization = try? JSONDecoder().decode(
-            WhisperQuantizedModelConfig.self,
+        let quantConfig = try JSONDecoder().decode(
+            WhisperQuantizationConfig.self,
             from: configData
-        ).quantization {
-            quantize(
-                model: model,
-                groupSize: quantization.groupSize,
-                bits: quantization.bits,
-                filter: { path, module in
-                    module is Linear || path.hasSuffix("decoder.embed_tokens")
-                }
-            )
-        }
+        )
 
         let files = try FileManager.default.contentsOfDirectory(
             at: modelDirectory,
@@ -531,6 +557,23 @@ public final class WhisperModel: Module, STTGenerationModel {
             weights.merge(shard) { _, new in new }
         }
         let sanitized = sanitize(weights: weights, config: config)
+
+        // Instantiate QuantizedLinear/QuantizedEmbedding only for layers whose
+        // checkpoint carries quantized weights (`<path>.scales`), leaving
+        // everything else untouched. Supports the MLX per-layer mixed-precision
+        // schema (e.g. encoder int8 + decoder int4) as well as the flat form.
+        if let perLayerQuant = quantConfig.perLayerQuantization {
+            quantize(model: model) { path, module in
+                guard module is Linear || path.hasSuffix("decoder.embed_tokens") else {
+                    return nil
+                }
+                if sanitized["\(path).scales"] != nil {
+                    return perLayerQuant.quantization(layer: path)?.asTuple
+                }
+                return nil
+            }
+        }
+
         try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
 
         // mlx-community Whisper repos ship weights only; fetch the tokenizer
@@ -663,16 +706,37 @@ public final class WhisperModel: Module, STTGenerationModel {
     }
 }
 
-private struct WhisperQuantizedModelConfig: Decodable {
-    let quantization: WhisperQuantizationConfig?
-}
-
 private struct WhisperQuantizationConfig: Decodable {
-    let groupSize: Int
-    let bits: Int
+    let perLayerQuantization: BaseConfiguration.PerLayerQuantization?
 
-    private enum CodingKeys: String, CodingKey {
-        case groupSize = "group_size"
-        case bits
+    init(from decoder: Decoder) throws {
+        // Whisper configs carry a `model_type`, so BaseConfiguration decodes
+        // directly and understands both the flat form
+        // ("quantization": {"group_size": N, "bits": N}) and interleaved
+        // per-layer overrides ("quantization": {..., "decoder.": {...}}).
+        if let base = try? BaseConfiguration(from: decoder) {
+            self.perLayerQuantization = base.perLayerQuantization
+            return
+        }
+
+        // Fall back to reading a flat 'quantization' object directly.
+        struct FlatQuantization: Decodable {
+            let groupSize: Int
+            let bits: Int
+            enum CodingKeys: String, CodingKey {
+                case groupSize = "group_size"
+                case bits
+            }
+        }
+        enum Keys: String, CodingKey { case quantization }
+        let container = try decoder.container(keyedBy: Keys.self)
+        if let q = try? container.decode(FlatQuantization.self, forKey: .quantization) {
+            self.perLayerQuantization = BaseConfiguration.PerLayerQuantization(
+                quantization: BaseConfiguration.Quantization(groupSize: q.groupSize, bits: q.bits),
+                perLayerQuantization: [:]
+            )
+        } else {
+            self.perLayerQuantization = nil
+        }
     }
 }
