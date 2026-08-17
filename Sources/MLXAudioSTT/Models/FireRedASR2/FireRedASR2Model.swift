@@ -127,21 +127,18 @@ final class FireRedASR2ConformerFeedForward: Module {
 
 final class FireRedASR2ConformerConvolution: Module {
     @ModuleInfo(key: "pre_layer_norm") var preLayerNorm: LayerNorm
-    @ModuleInfo(key: "pointwise_conv1") var pointwiseConv1: Conv1d
+    @ModuleInfo(key: "pointwise_conv1") var pointwiseConv1: Linear
     @ModuleInfo(key: "depthwise_conv") var depthwiseConv: Conv1d
     @ModuleInfo(key: "batch_norm") var batchNorm: LayerNorm
-    @ModuleInfo(key: "pointwise_conv2") var pointwiseConv2: Conv1d
+    @ModuleInfo(key: "pointwise_conv2") var pointwiseConv2: Linear
 
     init(dModel: Int, kernelSize: Int = 33) {
         let padding = (kernelSize - 1) / 2
 
         self._preLayerNorm.wrappedValue = LayerNorm(dimensions: dModel)
-        self._pointwiseConv1.wrappedValue = Conv1d(
-            inputChannels: dModel,
-            outputChannels: dModel * 4,
-            kernelSize: 1,
-            bias: false
-        )
+        // Kernel-size-1 convolutions expressed as Linear (identical math on
+        // channels-last [N, L, C] input) so weight quantization covers them.
+        self._pointwiseConv1.wrappedValue = Linear(dModel, dModel * 4, bias: false)
         self._depthwiseConv.wrappedValue = Conv1d(
             inputChannels: dModel * 2,
             outputChannels: dModel * 2,
@@ -151,12 +148,7 @@ final class FireRedASR2ConformerConvolution: Module {
             bias: false
         )
         self._batchNorm.wrappedValue = LayerNorm(dimensions: dModel * 2)
-        self._pointwiseConv2.wrappedValue = Conv1d(
-            inputChannels: dModel * 2,
-            outputChannels: dModel,
-            kernelSize: 1,
-            bias: false
-        )
+        self._pointwiseConv2.wrappedValue = Linear(dModel * 2, dModel, bias: false)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -342,8 +334,8 @@ final class FireRedASR2PositionalEncoding {
         self.pe = MLXArray(values).reshaped([1, maxLen, dModel])
     }
 
-    func callAsFunction(length: Int) -> MLXArray {
-        pe[0..., 0..<length, 0...]
+    func callAsFunction(length: Int, offset: Int = 0) -> MLXArray {
+        pe[0..., offset..<(offset + length), 0...]
     }
 }
 
@@ -368,17 +360,27 @@ final class FireRedASR2DecoderMultiHeadAttention: Module {
         self._fc.wrappedValue = Linear(nHead * dK, dModel)
     }
 
-    func callAsFunction(
-        _ q: MLXArray,
-        k: MLXArray,
-        v: MLXArray,
+    func projectQueries(_ q: MLXArray) -> MLXArray {
+        wQs(q).reshaped([q.shape[0], q.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
+    }
+
+    func projectKeys(_ k: MLXArray) -> MLXArray {
+        wKs(k).reshaped([k.shape[0], k.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
+    }
+
+    func projectValues(_ v: MLXArray) -> MLXArray {
+        wVs(v).reshaped([v.shape[0], v.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
+    }
+
+    /// Attention over pre-projected queries/keys/values in [B, nHead, T, dK]
+    /// layout; returns [B, Tq, dModel] after the output projection.
+    func attend(
+        queries qProj: MLXArray,
+        keys kProj: MLXArray,
+        values vProj: MLXArray,
         mask: MLXArray? = nil
     ) -> MLXArray {
-        let batch = q.shape[0]
-
-        let qProj = wQs(q).reshaped([batch, q.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
-        let kProj = wKs(k).reshaped([batch, k.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
-        let vProj = wVs(v).reshaped([batch, v.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
+        let batch = qProj.shape[0]
 
         let additiveMask = mask.map {
             let zero = MLXArray.zeros($0.shape, dtype: qProj.dtype)
@@ -393,8 +395,22 @@ final class FireRedASR2DecoderMultiHeadAttention: Module {
             mask: additiveMask
         )
         var output = attended
-        output = output.transposed(0, 2, 1, 3).reshaped([batch, q.shape[1], nHead * dK])
+        output = output.transposed(0, 2, 1, 3).reshaped([batch, qProj.shape[2], nHead * dK])
         return fc(output)
+    }
+
+    func callAsFunction(
+        _ q: MLXArray,
+        k: MLXArray,
+        v: MLXArray,
+        mask: MLXArray? = nil
+    ) -> MLXArray {
+        attend(
+            queries: projectQueries(q),
+            keys: projectKeys(k),
+            values: projectValues(v),
+            mask: mask
+        )
     }
 }
 
@@ -409,6 +425,18 @@ final class FireRedASR2PositionwiseFeedForward: Module {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         w2(gelu(w1(x)))
+    }
+}
+
+/// Per-layer self-attention KV cache for incremental decoding. Keys/values
+/// are stored post-projection in [B, nHead, T, dK] layout.
+public struct FireRedASR2DecoderKVCache {
+    public var keys: MLXArray
+    public var values: MLXArray
+
+    public init(keys: MLXArray, values: MLXArray) {
+        self.keys = keys
+        self.values = values
     }
 }
 
@@ -432,38 +460,42 @@ final class FireRedASR2DecoderLayer: Module {
     func callAsFunction(
         _ x: MLXArray,
         encoderOutput: MLXArray,
-        selfAttnMask: MLXArray? = nil,
-        cache: MLXArray? = nil
+        selfAttnMask: MLXArray? = nil
     ) -> MLXArray {
-        var residual = x
         let xNorm = selfAttnNorm(x)
-
-        let query: MLXArray
-        let mask: MLXArray?
-        if cache != nil {
-            query = xNorm[0..., (xNorm.shape[1] - 1)..<xNorm.shape[1], 0...]
-            residual = residual[0..., (residual.shape[1] - 1)..<residual.shape[1], 0...]
-            if let selfAttnMask {
-                mask = selfAttnMask[0..., (selfAttnMask.shape[1] - 1)..<selfAttnMask.shape[1], 0...]
-            } else {
-                mask = nil
-            }
-        } else {
-            query = xNorm
-            mask = selfAttnMask
-        }
-
-        var y = residual + selfAttn(query, k: xNorm, v: xNorm, mask: mask)
-        residual = y
-        y = residual + crossAttn(crossAttnNorm(y), k: encoderOutput, v: encoderOutput)
-
-        residual = y
-        y = residual + mlp(mlpNorm(y))
-
-        if let cache {
-            y = MLX.concatenated([cache, y], axis: 1)
-        }
+        var y = x + selfAttn(xNorm, k: xNorm, v: xNorm, mask: selfAttnMask)
+        y = y + crossAttn(crossAttnNorm(y), k: encoderOutput, v: encoderOutput)
+        y = y + mlp(mlpNorm(y))
         return y
+    }
+
+    /// Incremental decode step for a single new token (`x` is [B, 1, dModel]).
+    /// Appends the token's self-attention K/V to `cache` and attends over the
+    /// full cache; cross-attention reuses the precomputed encoder K/V. The
+    /// single-position query sees all history, so no causal mask is needed.
+    func step(
+        _ x: MLXArray,
+        crossKeys: MLXArray,
+        crossValues: MLXArray,
+        cache: FireRedASR2DecoderKVCache?
+    ) -> (MLXArray, FireRedASR2DecoderKVCache) {
+        let xNorm = selfAttnNorm(x)
+        var keys = selfAttn.projectKeys(xNorm)
+        var values = selfAttn.projectValues(xNorm)
+        if let cache {
+            keys = MLX.concatenated([cache.keys, keys], axis: 2)
+            values = MLX.concatenated([cache.values, values], axis: 2)
+        }
+
+        var y = x + selfAttn.attend(queries: selfAttn.projectQueries(xNorm), keys: keys, values: values)
+        y = y + crossAttn.attend(
+            queries: crossAttn.projectQueries(crossAttnNorm(y)),
+            keys: crossKeys,
+            values: crossValues
+        )
+        y = y + mlp(mlpNorm(y))
+
+        return (y, FireRedASR2DecoderKVCache(keys: keys, values: values))
     }
 }
 
@@ -524,56 +556,59 @@ final class FireRedASR2TransformerDecoder: Module {
         return (take(x, topIndices, axis: -1), topIndices)
     }
 
-    private func decoderState(
-        tokens: MLXArray,
-        encoderOutput: MLXArray,
-        cache: [MLXArray?]? = nil
-    ) -> (MLXArray, [MLXArray?]) {
+    func callAsFunction(
+        _ tokens: MLXArray,
+        encoderOutput: MLXArray
+    ) -> MLXArray {
         let seqLen = tokens.shape[1]
         let causal = causalMask(length: seqLen)
 
         var hiddenStates = tgtWordEmb(tokens) * MLXArray(scale) + positionalEncoding(length: seqLen)
-        var newCaches: [MLXArray?] = []
+        for layer in layerStack {
+            hiddenStates = layer(
+                hiddenStates,
+                encoderOutput: encoderOutput,
+                selfAttnMask: causal
+            )
+        }
+
+        return tgtWordPrj(layerNormOut(hiddenStates))
+    }
+
+    /// Precompute the per-layer cross-attention K/V projections of the encoder
+    /// output ([B, nHead, T, dK]) once, instead of re-projecting at every
+    /// decode step.
+    func crossAttnKV(encoderOutput: MLXArray) -> [(keys: MLXArray, values: MLXArray)] {
+        layerStack.map {
+            ($0.crossAttn.projectKeys(encoderOutput), $0.crossAttn.projectValues(encoderOutput))
+        }
+    }
+
+    /// Incremental decode step: `token` holds only the newest token(s)
+    /// ([B, T] with T typically 1) at absolute position `offset`.
+    func decodeOneStep(
+        _ token: MLXArray,
+        crossKV: [(keys: MLXArray, values: MLXArray)],
+        cache: [FireRedASR2DecoderKVCache?],
+        offset: Int
+    ) -> (MLXArray, [FireRedASR2DecoderKVCache?]) {
+        var hiddenStates = tgtWordEmb(token) * MLXArray(scale)
+            + positionalEncoding(length: token.shape[1], offset: offset)
+        var newCaches: [FireRedASR2DecoderKVCache?] = []
         newCaches.reserveCapacity(layerStack.count)
 
         for (index, layer) in layerStack.enumerated() {
-            let next = layer(
+            let (next, newCache) = layer.step(
                 hiddenStates,
-                encoderOutput: encoderOutput,
-                selfAttnMask: causal,
-                cache: cache?[safe: index] ?? nil
+                crossKeys: crossKV[index].keys,
+                crossValues: crossKV[index].values,
+                cache: cache[safe: index] ?? nil
             )
             hiddenStates = next
-            newCaches.append(next)
+            newCaches.append(newCache)
         }
 
         hiddenStates = layerNormOut(hiddenStates)
-        return (hiddenStates, newCaches)
-    }
-
-    func callAsFunction(
-        _ tokens: MLXArray,
-        encoderOutput: MLXArray,
-        cache: [MLXArray?]? = nil
-    ) -> (MLXArray, [MLXArray?]) {
-        let (hiddenStates, newCaches) = decoderState(
-            tokens: tokens,
-            encoderOutput: encoderOutput,
-            cache: cache
-        )
-        return (tgtWordPrj(hiddenStates), newCaches)
-    }
-
-    func decodeOneStep(
-        _ tokens: MLXArray,
-        encoderOutput: MLXArray,
-        cache: [MLXArray?]
-    ) -> (MLXArray, [MLXArray?]) {
-        let (hiddenStates, newCaches) = decoderState(
-            tokens: tokens,
-            encoderOutput: encoderOutput,
-            cache: cache
-        )
         let logits = tgtWordPrj(hiddenStates[0..., (-1)..., 0...].squeezed(axis: 1))
         return (logits, newCaches)
     }
@@ -587,20 +622,33 @@ final class FireRedASR2TransformerDecoder: Module {
         eosPenalty: Float = 1.0
     ) -> ([Int32], [Float]) {
         let beamCount = max(1, beamSize)
-        let maxDecode = maxLen > 0 ? maxLen : encoderOutput.shape[1]
+        // Cap the default decode length at the expected token count
+        // (encoder is 4x subsampled from 100 fps frames, ~8 tokens/s plus
+        // margin) so audio without an EOS (e.g. noise) does not run to the
+        // full encoder length.
+        let maxDecode = maxLen > 0
+            ? maxLen
+            : min(encoderOutput.shape[1], encoderOutput.shape[1] * 4 / 100 * 8 + 8)
         let expandedEncoder = beamCount > 1
             ? MLX.repeated(encoderOutput, count: beamCount, axis: 0)
             : encoderOutput
+        let crossKV = crossAttnKV(encoderOutput: expandedEncoder)
 
-        var tokens = MLX.full([beamCount, 1], values: Int32(sosID), type: Int32.self)
+        var stepToken = MLX.full([beamCount, 1], values: Int32(sosID), type: Int32.self)
+        var tokens = stepToken
         var scores = Array(repeating: -Float.greatestFiniteMagnitude, count: beamCount)
         scores[0] = 0
         var isFinished = Array(repeating: false, count: beamCount)
-        var caches = Array<MLXArray?>(repeating: nil, count: nLayers)
+        var caches = Array<FireRedASR2DecoderKVCache?>(repeating: nil, count: nLayers)
         var confidences = Array(repeating: [Float](), count: beamCount)
 
-        for _ in 0..<maxDecode {
-            let (logits, newCaches) = decodeOneStep(tokens, encoderOutput: expandedEncoder, cache: caches)
+        for step in 0..<maxDecode {
+            let (logits, newCaches) = decodeOneStep(
+                stepToken,
+                crossKV: crossKV,
+                cache: caches,
+                offset: step
+            )
             caches = newCaches
 
             var stepScores = MLX.log(softmax(logits / MLXArray(softmaxSmoothing), axis: -1) + MLXArray(Float(1e-10)))
@@ -678,8 +726,14 @@ final class FireRedASR2TransformerDecoder: Module {
 
             tokens = take(tokens, beamIndices, axis: 0)
             tokens = MLX.concatenated([tokens, newTokenArray], axis: 1)
+            stepToken = newTokenArray
             caches = caches.map { cache in
-                cache.map { take($0, beamIndices, axis: 0) }
+                cache.map {
+                    FireRedASR2DecoderKVCache(
+                        keys: take($0.keys, beamIndices, axis: 0),
+                        values: take($0.values, beamIndices, axis: 0)
+                    )
+                }
             }
 
             var nextScores = Array(repeating: -Float.greatestFiniteMagnitude, count: beamCount)
@@ -798,18 +852,28 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
 
     public func callAsFunction(_ features: MLXArray, tokens: MLXArray) -> MLXArray {
         let encoderOutput = encode(features)
-        return decoder(tokens, encoderOutput: encoderOutput).0
+        return decoder(tokens, encoderOutput: encoderOutput)
     }
 
+    /// Precompute per-layer cross-attention K/V ([B, nHead, T, dK]) for
+    /// incremental decoding with ``decodeOneStep(_:crossKV:cache:offset:)``.
+    public func crossAttnKV(encoderOutput: MLXArray) -> [(keys: MLXArray, values: MLXArray)] {
+        decoder.crossAttnKV(encoderOutput: encoderOutput)
+    }
+
+    /// Incremental decode step. `token` holds only the newest token ([B, 1])
+    /// at absolute position `offset`; `cache` carries per-layer self-attention
+    /// K/V from previous steps.
     public func decodeOneStep(
-        _ tokens: MLXArray,
-        encoderOutput: MLXArray,
-        cache: [MLXArray?] = []
-    ) -> (MLXArray, [MLXArray?]) {
+        _ token: MLXArray,
+        crossKV: [(keys: MLXArray, values: MLXArray)],
+        cache: [FireRedASR2DecoderKVCache?] = [],
+        offset: Int = 0
+    ) -> (MLXArray, [FireRedASR2DecoderKVCache?]) {
         let preparedCache = cache.count == decoder.nLayers
             ? cache
-            : Array(repeating: Optional<MLXArray>.none, count: decoder.nLayers)
-        return decoder.decodeOneStep(tokens, encoderOutput: encoderOutput, cache: preparedCache)
+            : Array(repeating: Optional<FireRedASR2DecoderKVCache>.none, count: decoder.nLayers)
+        return decoder.decodeOneStep(token, crossKV: crossKV, cache: preparedCache, offset: offset)
     }
 
     public func generate(
@@ -938,10 +1002,23 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             if (
                 newKey.contains("pointwise_conv1.weight")
                     || newKey.contains("pointwise_conv2.weight")
-                    || newKey.contains("depthwise_conv.weight")
             ) && newValue.ndim == 3 {
+                // Pointwise convs are Linear now; community weights store the
+                // PyTorch Conv1d layout [O, I, 1] -> reshape to [O, I].
+                newValue = newValue.reshaped(newValue.shape[0], newValue.shape[1])
+            } else if newKey.contains("depthwise_conv.weight"), newValue.ndim == 3,
+                newValue.shape[1] == 1
+            {
+                // PyTorch depthwise layout [O, 1, K] -> MLX [O, K, 1].
+                // Already-converted (re-exported) weights have K in shape[1]
+                // and pass through untouched, keeping sanitize idempotent.
                 newValue = newValue.transposed(0, 2, 1)
-            } else if newKey.contains("input_preprocessor.conv"), newKey.contains("weight"), newValue.ndim == 4 {
+            } else if newKey.contains("input_preprocessor.conv"), newKey.contains("weight"),
+                newValue.ndim == 4, newValue.shape[3] == 3
+            {
+                // PyTorch Conv2d layout [O, I, H, W] -> MLX [O, H, W, I].
+                // shape[3] == 3 means the last axis is still the 3x3 kernel;
+                // re-exported weights already have in-channels last and skip.
                 newValue = newValue.transposed(0, 2, 3, 1)
             }
 
@@ -961,6 +1038,7 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         let configURL = modelDirectory.appendingPathComponent("config.json")
         let configData = try Data(contentsOf: configURL)
         let config = try JSONDecoder().decode(FireRedASR2Config.self, from: configData)
+        let quantConfig = try JSONDecoder().decode(FireRedASR2QuantizationConfig.self, from: configData)
 
         let model = FireRedASR2Model(config)
         try model.loadAssets(from: modelDirectory)
@@ -980,6 +1058,18 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         }
 
         let sanitized = sanitize(weights: weights)
+
+        // Instantiate QuantizedLinear only for layers whose checkpoint carries
+        // quantized weights (`<path>.scales`), leaving everything else untouched.
+        if let perLayerQuant = quantConfig.perLayerQuantization {
+            quantize(model: model) { path, _ in
+                if sanitized["\(path).scales"] != nil {
+                    return perLayerQuant.quantization(layer: path)?.asTuple
+                }
+                return nil
+            }
+        }
+
         try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
         eval(model)
         return model
@@ -1003,6 +1093,41 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             cache: cache
         )
         return try fromDirectory(modelDirectory)
+    }
+}
+
+private struct FireRedASR2QuantizationConfig: Decodable {
+    let perLayerQuantization: BaseConfiguration.PerLayerQuantization?
+
+    init(from decoder: Decoder) throws {
+        // FireRedASR2 configs carry a `model_type`, so BaseConfiguration decodes
+        // directly and understands both the flat form
+        // ("quantization": {"group_size": N, "bits": N}) and interleaved
+        // per-layer overrides ("quantization": {..., "decoder.": {...}}).
+        if let base = try? BaseConfiguration(from: decoder) {
+            self.perLayerQuantization = base.perLayerQuantization
+            return
+        }
+
+        // Fall back to reading a flat 'quantization' object directly.
+        struct FlatQuantization: Decodable {
+            let groupSize: Int
+            let bits: Int
+            enum CodingKeys: String, CodingKey {
+                case groupSize = "group_size"
+                case bits
+            }
+        }
+        enum Keys: String, CodingKey { case quantization }
+        let container = try decoder.container(keyedBy: Keys.self)
+        if let q = try? container.decode(FlatQuantization.self, forKey: .quantization) {
+            self.perLayerQuantization = BaseConfiguration.PerLayerQuantization(
+                quantization: BaseConfiguration.Quantization(groupSize: q.groupSize, bits: q.bits),
+                perLayerQuantization: [:]
+            )
+        } else {
+            self.perLayerQuantization = nil
+        }
     }
 }
 

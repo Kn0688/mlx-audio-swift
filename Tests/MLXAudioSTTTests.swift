@@ -3940,26 +3940,53 @@ struct FireRedASR2Tests {
         let encoderOutput = model.encode(features)
         #expect(encoderOutput.shape == [1, 3, 16])
 
-        let tokens = MLXArray([Int32(config.sosID), 1]).reshaped([1, 2])
-        let (logits, cache) = model.decodeOneStep(tokens, encoderOutput: encoderOutput)
+        let crossKV = model.crossAttnKV(encoderOutput: encoderOutput)
+        #expect(crossKV.count == config.decoder.nLayers)
+        #expect(crossKV[0].keys.shape == [1, 4, 3, 4])
+
+        let tokens = MLXArray([Int32(config.sosID)]).reshaped([1, 1])
+        let (logits, cache) = model.decodeOneStep(tokens, crossKV: crossKV)
         #expect(logits.shape == [1, config.odim])
         #expect(cache.count == config.decoder.nLayers)
-        #expect(cache[0]?.shape == [1, 2, 16])
+        #expect(cache[0]?.keys.shape == [1, 4, 1, 4])
+        #expect(cache[0]?.values.shape == [1, 4, 1, 4])
+
+        // A second incremental step appends to the KV cache.
+        let nextToken = MLXArray([Int32(1)]).reshaped([1, 1])
+        let (nextLogits, nextCache) = model.decodeOneStep(
+            nextToken, crossKV: crossKV, cache: cache, offset: 1)
+        #expect(nextLogits.shape == [1, config.odim])
+        #expect(nextCache[0]?.keys.shape == [1, 4, 2, 4])
     }
 
     @Test func sanitizeRemapsAndTransposesWeights() {
         let weights: [String: MLXArray] = [
             "encoder.input_preprocessor.conv.0.weight": MLXArray.zeros([8, 1, 3, 3], type: Float.self),
             "encoder.layer_stack.0.ffn1.net.1.weight": MLXArray.zeros([16, 8], type: Float.self),
-            "encoder.layer_stack.0.conv.pointwise_conv1.weight": MLXArray.zeros([8, 4, 3], type: Float.self),
+            "encoder.layer_stack.0.conv.pointwise_conv1.weight": MLXArray.zeros([8, 4, 1], type: Float.self),
             "decoder.tgt_word_emb.weight": MLXArray.zeros([6, 8], type: Float.self),
         ]
 
         let sanitized = FireRedASR2Model.sanitize(weights: weights)
         #expect(sanitized["encoder.input_preprocessor.conv1.weight"]?.shape == [8, 3, 3, 1])
         #expect(sanitized["encoder.layer_stack.0.ffn1.net_1.weight"] != nil)
-        #expect(sanitized["encoder.layer_stack.0.conv.pointwise_conv1.weight"]?.shape == [8, 3, 4])
+        #expect(sanitized["encoder.layer_stack.0.conv.pointwise_conv1.weight"]?.shape == [8, 4])
         #expect(sanitized["decoder.tgt_word_prj.weight"]?.shape == [6, 8])
+    }
+
+    @Test func sanitizeIsIdempotentForExportedWeights() {
+        // Weights re-exported by tools/firered-export are already in MLX
+        // layout; sanitize must leave them untouched.
+        let weights: [String: MLXArray] = [
+            "encoder.input_preprocessor.conv1.weight": MLXArray.zeros([8, 3, 3, 1], type: Float.self),
+            "encoder.layer_stack.0.conv.depthwise_conv.weight": MLXArray.zeros([8, 15, 1], type: Float.self),
+            "encoder.layer_stack.0.conv.pointwise_conv2.weight": MLXArray.zeros([8, 4], type: Float.self),
+        ]
+
+        let sanitized = FireRedASR2Model.sanitize(weights: weights)
+        #expect(sanitized["encoder.input_preprocessor.conv1.weight"]?.shape == [8, 3, 3, 1])
+        #expect(sanitized["encoder.layer_stack.0.conv.depthwise_conv.weight"]?.shape == [8, 15, 1])
+        #expect(sanitized["encoder.layer_stack.0.conv.pointwise_conv2.weight"]?.shape == [8, 4])
     }
 }
 
