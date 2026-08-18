@@ -86,6 +86,21 @@ Quantized output directories can be loaded through
 hub cache as `~/.cache/huggingface/hub/mlx-audio/<org>_<name>/` and passing
 `<org>/<name>` (the name must contain "firered" for type inference).
 
+## Benchmark results
+
+fp32 model (`mlx-community/FireRedASR2-AED-mlx`), Apple Silicon, 5 wavs /
+64.9 s of 16 kHz audio:
+
+| | RTF | notes |
+|---|---|---|
+| before 2026-08 optimizations | 0.571 | |
+| after | 0.222 | 2.6x; transcripts token-identical |
+
+The optimizations are runtime-only (positional encoding vectorization,
+beam-order-aware KV cache gather skip, cross-KV projection at batch 1,
+fused logSoftmax, cached mel filterbank/window) — already-exported
+checkpoints (bf16, int8, 8e4d) benefit without re-exporting.
+
 ## Mixed-precision quantization (encoder int8 + decoder int4)
 
 `FireRedASR2Model.fromDirectory` decodes the standard MLX per-layer

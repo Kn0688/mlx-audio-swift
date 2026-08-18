@@ -35,3 +35,6 @@ let output = model.generate(
 ## Notes
 
 - Input audio should be mono 16 kHz. `loadAudioArray(from:sampleRate:)` can resample automatically.
+- Beam search with `beamSize > 1` scores each beam's candidates with its own
+  logits; earlier builds scored all candidates with beam 0's logits (fixed
+  2026-08, see the `topK` per-row gather in `FireRedASR2Model.swift`).
