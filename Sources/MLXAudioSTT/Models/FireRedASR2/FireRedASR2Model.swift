@@ -54,45 +54,34 @@ final class FireRedASR2RelPositionalEncoding {
     let pe: MLXArray
 
     init(dModel: Int, maxLen: Int = 5000) {
-        var positive = [Float](repeating: 0, count: maxLen * dModel)
-        var negative = [Float](repeating: 0, count: maxLen * dModel)
-
         let halfDim = dModel / 2
-        var divTerm = [Float](repeating: 0, count: max(halfDim, 1))
+        var exponentValues = [Float](repeating: 0, count: halfDim)
         for i in 0..<halfDim {
-            divTerm[i] = exp(Float(2 * i) * (-log(10000.0) / Float(dModel)))
+            exponentValues[i] = Float(2 * i) * (-log(10000.0) / Float(dModel))
+        }
+        let divTerm = MLX.exp(MLXArray(exponentValues))
+
+        // Row order: positive offsets maxLen-1...0, then negative -1...-(maxLen-1).
+        var offsets = [Float]()
+        offsets.reserveCapacity(2 * maxLen - 1)
+        for position in stride(from: maxLen - 1, through: 0, by: -1) {
+            offsets.append(Float(position))
+        }
+        for position in 1..<maxLen {
+            offsets.append(Float(-position))
         }
 
-        for position in 0..<maxLen {
-            for i in 0..<halfDim {
-                let value = Float(position) * divTerm[i]
-                let posBase = position * dModel + 2 * i
-                positive[posBase] = sin(value)
-                if posBase + 1 < positive.count {
-                    positive[posBase + 1] = cos(value)
-                }
-                negative[posBase] = sin(-value)
-                if posBase + 1 < negative.count {
-                    negative[posBase + 1] = cos(-value)
-                }
-            }
+        let angles = MLXArray(offsets).expandedDimensions(axis: 1)
+            * divTerm.expandedDimensions(axis: 0)
+        var encoding = MLX.stacked([MLX.sin(angles), MLX.cos(angles)], axis: -1)
+            .reshaped([2 * maxLen - 1, 2 * halfDim])
+        if 2 * halfDim != dModel {
+            // Odd dModel: the final column stays zero, matching the original
+            // element-wise loop which never writes it.
+            let zeroColumn = MLXArray.zeros([2 * maxLen - 1, dModel - 2 * halfDim], type: Float.self)
+            encoding = MLX.concatenated([encoding, zeroColumn], axis: -1)
         }
-
-        var merged = [Float]()
-        merged.reserveCapacity((2 * maxLen - 1) * dModel)
-
-        for position in (0..<maxLen).reversed() {
-            let start = position * dModel
-            merged.append(contentsOf: positive[start..<(start + dModel)])
-        }
-        if maxLen > 1 {
-            for position in 1..<maxLen {
-                let start = position * dModel
-                merged.append(contentsOf: negative[start..<(start + dModel)])
-            }
-        }
-
-        self.pe = MLXArray(merged).reshaped([1, 2 * maxLen - 1, dModel])
+        self.pe = encoding.expandedDimensions(axis: 0)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -229,9 +218,10 @@ final class FireRedASR2RelPosMultiHeadAttention: Module {
         let vProj = wVs(layerNormV(v)).reshaped([batch, v.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
         let pProj = linearPos(posEmb).reshaped([posEmb.shape[0], posEmb.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
 
-        let qTransposed = qProj.transposed(0, 2, 1, 3)
-        let qWithBiasU = (qTransposed + posBiasU).transposed(0, 2, 1, 3)
-        let qWithBiasV = (qTransposed + posBiasV).transposed(0, 2, 1, 3)
+        // Add the per-head positional biases directly in [B, nHead, T, dK]
+        // layout instead of transposing back and forth.
+        let qWithBiasU = qProj + posBiasU.reshaped([1, nHead, 1, dK])
+        let qWithBiasV = qProj + posBiasV.reshaped([1, nHead, 1, dK])
 
         let matrixAC = qWithBiasU.matmul(kProj.transposed(0, 1, 3, 2))
         var matrixBD = qWithBiasV.matmul(pProj.transposed(0, 1, 3, 2))
@@ -313,25 +303,23 @@ final class FireRedASR2PositionalEncoding {
     let pe: MLXArray
 
     init(dModel: Int, maxLen: Int = 5000) {
-        var values = [Float](repeating: 0, count: maxLen * dModel)
         let halfDim = dModel / 2
-        var divTerm = [Float](repeating: 0, count: max(halfDim, 1))
+        var exponentValues = [Float](repeating: 0, count: halfDim)
         for i in 0..<halfDim {
-            divTerm[i] = exp(Float(2 * i) * (-log(10000.0) / Float(dModel)))
+            exponentValues[i] = Float(2 * i) * (-log(10000.0) / Float(dModel))
         }
+        let divTerm = MLX.exp(MLXArray(exponentValues))
 
-        for position in 0..<maxLen {
-            for i in 0..<halfDim {
-                let value = Float(position) * divTerm[i]
-                let base = position * dModel + 2 * i
-                values[base] = sin(value)
-                if base + 1 < values.count {
-                    values[base + 1] = cos(value)
-                }
-            }
+        let positions = MLXArray((0..<maxLen).map { Float($0) })
+        let angles = positions.expandedDimensions(axis: 1)
+            * divTerm.expandedDimensions(axis: 0)
+        var encoding = MLX.stacked([MLX.sin(angles), MLX.cos(angles)], axis: -1)
+            .reshaped([maxLen, 2 * halfDim])
+        if 2 * halfDim != dModel {
+            let zeroColumn = MLXArray.zeros([maxLen, dModel - 2 * halfDim], type: Float.self)
+            encoding = MLX.concatenated([encoding, zeroColumn], axis: -1)
         }
-
-        self.pe = MLXArray(values).reshaped([1, maxLen, dModel])
+        self.pe = encoding.expandedDimensions(axis: 0)
     }
 
     func callAsFunction(length: Int, offset: Int = 0) -> MLXArray {
@@ -545,7 +533,7 @@ final class FireRedASR2TransformerDecoder: Module {
         return (row .>= col).expandedDimensions(axis: 0)
     }
 
-    private func topK(_ x: MLXArray, k: Int) -> (MLXArray, MLXArray) {
+    static func topK(_ x: MLXArray, k: Int) -> (MLXArray, MLXArray) {
         let count = min(max(k, 1), x.shape[x.ndim - 1])
         let sortedIndices = MLX.argSort(-x, axis: -1)
         if x.ndim == 1 {
@@ -553,7 +541,9 @@ final class FireRedASR2TransformerDecoder: Module {
             return (take(x, topIndices, axis: -1), topIndices)
         }
         let topIndices = sortedIndices[0..., 0..<count]
-        return (take(x, topIndices, axis: -1), topIndices)
+        // takeAlong binds each index row to the matching input row; plain
+        // `take` would broadcast the flattened indices across every row.
+        return (takeAlong(x, topIndices, axis: -1), topIndices)
     }
 
     func callAsFunction(
@@ -629,10 +619,18 @@ final class FireRedASR2TransformerDecoder: Module {
         let maxDecode = maxLen > 0
             ? maxLen
             : min(encoderOutput.shape[1], encoderOutput.shape[1] * 4 / 100 * 8 + 8)
-        let expandedEncoder = beamCount > 1
-            ? MLX.repeated(encoderOutput, count: beamCount, axis: 0)
-            : encoderOutput
-        let crossKV = crossAttnKV(encoderOutput: expandedEncoder)
+        // All beams share the same encoder output: project cross-attention
+        // K/V once at batch 1 and tile afterwards, instead of projecting a
+        // tiled encoder output (beamCount x redundant projection work).
+        var crossKV = crossAttnKV(encoderOutput: encoderOutput)
+        if beamCount > 1 {
+            crossKV = crossKV.map {
+                (
+                    keys: MLX.repeated($0.keys, count: beamCount, axis: 0),
+                    values: MLX.repeated($0.values, count: beamCount, axis: 0)
+                )
+            }
+        }
 
         var stepToken = MLX.full([beamCount, 1], values: Int32(sosID), type: Int32.self)
         var tokens = stepToken
@@ -651,7 +649,7 @@ final class FireRedASR2TransformerDecoder: Module {
             )
             caches = newCaches
 
-            var stepScores = MLX.log(softmax(logits / MLXArray(softmaxSmoothing), axis: -1) + MLXArray(Float(1e-10)))
+            var stepScores = logSoftmax(logits / MLXArray(softmaxSmoothing), axis: -1)
             if eosPenalty != 1.0 {
                 let scaledEOS = stepScores[0..., eosID..<(eosID + 1)] * MLXArray(eosPenalty)
                 var pieces: [MLXArray] = []
@@ -665,7 +663,7 @@ final class FireRedASR2TransformerDecoder: Module {
                 stepScores = MLX.concatenated(pieces, axis: -1)
             }
 
-            let (topScores, topTokens) = topK(stepScores, k: beamCount)
+            let (topScores, topTokens) = Self.topK(stepScores, k: beamCount)
             let topScoreValues = topScores.asArray(Float.self)
             let topTokenValues = topTokens.asArray(Int32.self)
 
@@ -721,20 +719,26 @@ final class FireRedASR2TransformerDecoder: Module {
             }
             let chosen = Array(candidates.prefix(beamCount))
 
-            let beamIndices = MLXArray(chosen.map { Int32($0.beamIndex) })
             let newTokenArray = MLXArray(chosen.map(\.token)).reshaped([beamCount, 1])
 
-            tokens = take(tokens, beamIndices, axis: 0)
-            tokens = MLX.concatenated([tokens, newTokenArray], axis: 1)
-            stepToken = newTokenArray
-            caches = caches.map { cache in
-                cache.map {
-                    FireRedASR2DecoderKVCache(
-                        keys: take($0.keys, beamIndices, axis: 0),
-                        values: take($0.values, beamIndices, axis: 0)
-                    )
+            // Reorder the token history and per-layer KV caches only when the
+            // beam order actually changed; beam search often keeps the same
+            // order, in which case the gathers are pure overhead.
+            let beamOrderChanged = chosen.enumerated().contains { $0.element.beamIndex != $0.offset }
+            if beamOrderChanged {
+                let beamIndices = MLXArray(chosen.map { Int32($0.beamIndex) })
+                tokens = take(tokens, beamIndices, axis: 0)
+                caches = caches.map { cache in
+                    cache.map {
+                        FireRedASR2DecoderKVCache(
+                            keys: take($0.keys, beamIndices, axis: 0),
+                            values: take($0.values, beamIndices, axis: 0)
+                        )
+                    }
                 }
             }
+            tokens = MLX.concatenated([tokens, newTokenArray], axis: 1)
+            stepToken = newTokenArray
 
             var nextScores = Array(repeating: -Float.greatestFiniteMagnitude, count: beamCount)
             var nextFinished = Array(repeating: false, count: beamCount)

@@ -7,6 +7,20 @@ enum FireRedASR2Audio {
     static let hopLength = 160
     static let numMels = 80
 
+    /// Cached for the standard 16 kHz / 400-sample configuration; both are
+    /// pure functions of the constants and were previously rebuilt from
+    /// scalar loops on every `extractFbank` call. The arrays are immutable
+    /// after creation, hence `nonisolated(unsafe)`.
+    nonisolated(unsafe) private static let sharedWindow = hammingWindow(size: frameLength, periodic: false)
+    nonisolated(unsafe) private static let sharedMelBank = melFilters(
+        sampleRate: sampleRate,
+        nFft: nextPowerOfTwo(frameLength),
+        nMels: numMels,
+        fMin: 20.0,
+        norm: nil,
+        melScale: .htk
+    )
+
     static func extractFbank(_ audio: MLXArray) -> MLXArray {
         var waveform = audio
         if waveform.ndim > 1 {
@@ -72,7 +86,9 @@ enum FireRedASR2Audio {
         let rest = frames[0..., 1..<winLength] - preemph * frames[0..., 0..<(winLength - 1)]
         frames = MLX.concatenated([first, rest], axis: 1)
 
-        let window = hammingWindow(size: winLength, periodic: false)
+        let window = winLength == Self.frameLength
+            ? Self.sharedWindow
+            : hammingWindow(size: winLength, periodic: false)
         frames = frames * window
 
         let fftLength = nextPowerOfTwo(winLength)
@@ -82,14 +98,20 @@ enum FireRedASR2Audio {
         }
 
         let powerSpectrum = MLX.abs(MLXFFT.rfft(frames, axis: 1)).square()
-        let melBank = melFilters(
-            sampleRate: sampleRate,
-            nFft: fftLength,
-            nMels: numMels,
-            fMin: 20.0,
-            norm: nil,
-            melScale: .htk
+        let melBank = (
+            sampleRate == Self.sampleRate
+                && fftLength == nextPowerOfTwo(Self.frameLength)
+                && numMels == Self.numMels
         )
+            ? Self.sharedMelBank
+            : melFilters(
+                sampleRate: sampleRate,
+                nFft: fftLength,
+                nMels: numMels,
+                fMin: 20.0,
+                norm: nil,
+                melScale: .htk
+            )
         let fbanks = MLX.matmul(powerSpectrum, melBank)
         return MLX.log(MLX.maximum(fbanks, MLXArray(Float(1e-10))))
     }

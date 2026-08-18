@@ -11,7 +11,7 @@ public protocol STSModel: AnyObject {
 
 // MARK: - Loaded Model Container
 
-public enum LoadedSTSModel {
+public enum LoadedSTSModel: @unchecked Sendable {
     case samAudio(SAMAudio)
     case lfmAudio(LFM2AudioModel)
     case mossFormer2SE(MossFormer2SEModel)

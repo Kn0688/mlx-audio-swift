@@ -3988,6 +3988,122 @@ struct FireRedASR2Tests {
         #expect(sanitized["encoder.layer_stack.0.conv.depthwise_conv.weight"]?.shape == [8, 15, 1])
         #expect(sanitized["encoder.layer_stack.0.conv.pointwise_conv2.weight"]?.shape == [8, 4])
     }
+
+    @Test func encoderRelPositionalEncodingMatchesFormula() {
+        let dModel = 16
+        let maxLen = 8
+        let encoding = FireRedASR2RelPositionalEncoding(dModel: dModel, maxLen: maxLen)
+        let pe = encoding.pe
+        #expect(pe.shape == [1, 2 * maxLen - 1, dModel])
+
+        let values = pe.reshaped([2 * maxLen - 1, dModel]).asArray(Float.self)
+        let halfDim = dModel / 2
+        func divTerm(_ i: Int) -> Float {
+            exp(Float(2 * i) * (-log(10000.0) / Float(dModel)))
+        }
+
+        for row in 0..<(2 * maxLen - 1) {
+            // Rows 0...(maxLen-1) hold positive offsets maxLen-1...0; rows
+            // maxLen... hold negative offsets -1...-(maxLen-1).
+            let offset = row <= maxLen - 1 ? maxLen - 1 - row : -(row - (maxLen - 1))
+            for i in 0..<halfDim {
+                let angle = Float(offset) * divTerm(i)
+                #expect(abs(values[row * dModel + 2 * i] - sin(angle)) < 1e-5)
+                #expect(abs(values[row * dModel + 2 * i + 1] - cos(angle)) < 1e-5)
+            }
+        }
+
+        // callAsFunction returns the 2*length-1 rows centred on offset 0.
+        let length = 3
+        let x = MLXArray.zeros([1, length, dModel], type: Float.self)
+        let sliced = encoding(x)
+        #expect(sliced.shape == [1, 2 * length - 1, dModel])
+        let expected = pe[0..., (maxLen - length)..<(maxLen - 1 + length), 0...]
+        let maxDiff = MLX.max(MLX.abs(sliced - expected)).item(Float.self)
+        #expect(maxDiff == 0)
+    }
+
+    @Test func decoderPositionalEncodingMatchesFormula() {
+        let dModel = 16
+        let maxLen = 8
+        let encoding = FireRedASR2PositionalEncoding(dModel: dModel, maxLen: maxLen)
+        let pe = encoding.pe
+        #expect(pe.shape == [1, maxLen, dModel])
+
+        let values = pe.reshaped([maxLen, dModel]).asArray(Float.self)
+        let halfDim = dModel / 2
+        for position in 0..<maxLen {
+            for i in 0..<halfDim {
+                let angle = Float(position) * exp(Float(2 * i) * (-log(10000.0) / Float(dModel)))
+                #expect(abs(values[position * dModel + 2 * i] - sin(angle)) < 1e-5)
+                #expect(abs(values[position * dModel + 2 * i + 1] - cos(angle)) < 1e-5)
+            }
+        }
+
+        let sliced = encoding(length: 2, offset: 3)
+        #expect(sliced.shape == [1, 2, dModel])
+        let maxDiff = MLX.max(MLX.abs(sliced - pe[0..., 3..<5, 0...])).item(Float.self)
+        #expect(maxDiff == 0)
+    }
+
+    @Test func topKReturnsTopValuesDescending() {
+        let x1 = MLXArray([Float(0.1), 2.5, -1.0, 3.3, 0.7, 2.4, -0.5])
+        let (values1, indices1) = FireRedASR2TransformerDecoder.topK(x1, k: 3)
+        #expect(values1.asArray(Float.self) == [3.3, 2.5, 2.4])
+        #expect(indices1.asArray(Int32.self) == [3, 1, 5])
+
+        let x2 = MLXArray([Float(0.1), 2.5, -1.0, 3.3, 1.1, -2.0, 4.0, 0.0], [2, 4])
+        let (values2, indices2) = FireRedASR2TransformerDecoder.topK(x2, k: 2)
+        #expect(values2.asArray(Float.self) == [3.3, 2.5, 4.0, 1.1])
+        #expect(indices2.asArray(Int32.self) == [3, 1, 2, 0])
+    }
+
+    @Test func beamSearchMatchesBaselineOutput() {
+        MLXRandom.seed(42)
+        let config = FireRedASR2Config(
+            odim: 32,
+            dModel: 16,
+            encoder: FireRedASR2EncoderConfig(
+                nLayers: 1, nHead: 4, dModel: 16, kernelSize: 15, peMaxlen: 128),
+            decoder: FireRedASR2DecoderConfig(
+                nLayers: 2, nHead: 4, dModel: 16, peMaxlen: 128)
+        )
+        let model = FireRedASR2Model(config)
+        eval(model)
+
+        let encoderOutput = MLXRandom.normal([1, 12, 16])
+        let (sequence, confidences) = model.decoder.beamSearch(
+            encoderOutput: encoderOutput, beamSize: 3)
+
+        // Pinned output of the corrected beam search (topK per-row gather
+        // fix + logSoftmax). The pre-fix implementation scored every beam's
+        // candidates with beam 0's logits and produced
+        // [3, 3, 3, 3, 3, 3, 4, 4] here.
+        #expect(sequence == [3, 3, 1, 14, 9, 4, 4, 4])
+        let expectedConfidences: [Float] = [
+            0.10417141, 0.09205305, 0.07174433, 0.07743147,
+            0.08286833, 0.058846395, 1.0, 1.0,
+        ]
+        #expect(confidences.count == expectedConfidences.count)
+        #expect(zip(confidences, expectedConfidences).allSatisfy { abs($0 - $1) < 1e-5 })
+    }
+
+    @Test func fbankValuesMatchBaseline() {
+        let count = 1600
+        let samples = (0..<count).map {
+            Float(sin(2.0 * Double.pi * 440.0 * Double($0) / 16000.0))
+        }
+        let fbank = FireRedASR2Audio.extractFbank(MLXArray(samples))
+        #expect(fbank.shape == [8, 80])
+
+        // Baseline captured from the pre-optimization implementation.
+        let row0 = fbank[0, 0..<4].asArray(Float.self)
+        let row7 = fbank[7, 76..<80].asArray(Float.self)
+        let expectedRow0: [Float] = [13.279889, 14.28548, 14.50006, 13.806087]
+        let expectedRow7: [Float] = [11.379105, 11.407492, 11.433474, 11.457071]
+        #expect(zip(row0, expectedRow0).allSatisfy { abs($0 - $1) < 1e-4 })
+        #expect(zip(row7, expectedRow7).allSatisfy { abs($0 - $1) < 1e-4 })
+    }
 }
 
 @Suite("FireRed ASR 2 Cached Tests", .serialized)
