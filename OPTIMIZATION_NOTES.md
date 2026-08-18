@@ -1,9 +1,12 @@
 # 性能优化复盘记录
 
-> 个人复盘文档。记录 2026-08 对 FireRedASR2 和 Whisper 两轮推理性能优化的
-> 完整过程、数据和结论，便于后续复盘与继续优化。
+> 个人复盘文档。记录 2026-08 对 FireRedASR2、Whisper、Parakeet 三轮推理性能
+> 优化的完整过程、代码细节、数据和结论，便于后续复盘、学习与继续优化。
 > 相关提交:`a967447`(FireRed 优化)、`0fb6116`(FireRed 文档)、
-> `ab2f357`(Whisper 优化)、`05bb684`(Whisper 文档)。
+> `ab2f357`(Whisper 优化)、`05bb684`(Whisper 文档)、
+> `8e7edf7`(Parakeet/Nemo 优化)。
+> 2026-08-18 追加:greedy vs beam 实测(第七节)、FireRedASR2 KV buffer
+> 预分配(第八节,含 bench `--beam` 工具改动,未提交)。
 
 ## 结果总览
 
@@ -13,131 +16,509 @@
 | Whisper medium (fp32) | 0.123 → **0.105**(~15%) | 1.4s → 1.2s | 5/5 逐字一致 | 7/7 单元测试 |
 | Parakeet TDT 0.6B (bf16) | 0.0123 → 0.0123(**持平**) | 持平 | 5/5 逐字一致 | Parakeet/Canary/BatchParity 全过 |
 
-测试集:5 个 16kHz wav(afconvert 从 Tests/media 转出，共 64.9s 音频，含
+测试集:5 个 16kHz wav(afconvert 从 Tests/media 转出,共 64.9s 音频,含
 1.5s~30s 不同时长),Apple Silicon,MLX 默认 GPU device。
 bench 工具:`tools/firered-export/bench`、`tools/whisper-export/bench`、
 `tools/parakeet-export/bench`(注意它的参数序是 `bench <wav_dir> <out.jsonl> [model_repo]`,和前两个不同)。
+
+## 阅读前提(术语与背景)
+
+- **RTF**(Real-Time Factor)= 推理耗时 / 音频时长。RTF 0.1 表示 10s 音频
+  1s 转写完,越小越快。
+- **MLX 是惰性求值**:op 只构图,`.item()` / `asArray` / `eval` 才触发真正
+  计算并把结果同步回 host。因此"每个 decode step 调一次 `.item()`"等于
+  每步一次 GPU→host 同步,是常见性能杀手。
+- **静态表(位置编码、mel 滤波器组、窗函数)是常量参数的纯函数**,用 Swift
+  标量循环逐元素构建既慢又没必要:要么向量化(外积 + 整批 `sin`/`cos`),
+  要么缓存复用。这是三轮优化里反复出现的同一个模式。
+- **Swift 6 严格并发**:静态 `MLXArray` 缓存非 Sendable,需要
+  `nonisolated(unsafe)`;可变字典缓存再加 `NSLock`。
+- **正弦位置编码的两种布局别搞混**:FireRed/NeMo 是 sin/cos **交错**
+  (even=sin, odd=cos);Whisper 是 **前半通道 sin、后半通道 cos**。
 
 ---
 
 ## 一、FireRedASR2(RTF 0.571 → 0.222)
 
-### 已落地的优化
+提交 `a967447`,主文件
+`Sources/MLXAudioSTT/Models/FireRedASR2/FireRedASR2Model.swift`、
+`FireRedASR2Audio.swift`。
 
-1. **位置编码向量化**(`FireRedASR2Model.swift`)
-   encoder rel-pos(5000×1280)和 decoder abs-pos 原本在 init 里用 Swift 双重
-   循环逐元素算 sin/cos 再拼 ~51MB 的 `[Float]`。改成 MLX 外积 +
-   `sin`/`cos`/`stacked` 一次图求值。这是加载时间 1.8s→1.3s 的主因。
-   注意 FireRed 是 sin/cos **交错**排布，Whisper 是 **前后两段**排布，别搞混。
+### 0. 成本结构:为什么提升这么大
 
-2. **beam 顺序不变时跳过 KV cache gather**(收益最大的一项)
-   原实现每个 decode step 都对 16 层的 K/V 按 `beamIndices` 做 `take` 重排，
-   哪怕顺序没变(beam search 大多数步顺序不变)。加 identity 检查后，长解码
-   收益极大:noisy_audio(10s)从 25.1s → 4.2s(**5.9x**)。
+模型规格:encoder 16 层 Conformer + decoder 16 层 Transformer,dModel 1280、
+20 头(dK 64)、词表 8667,默认 beamSize=3,fp32。
 
-3. **cross-attn K/V 先投影再 tile**
-   原来先 `repeated(encoderOutput, beam)` 再对 3 份相同内容做 16 层投影。
-   改成 batch=1 投影一次再 tile。**注意:MLX 的 SDPA 不支持 batch 维广播**
-   (K/V 的 batch 必须等于 Q,C++ 层直接抛错)，所以 tile 这步省不掉，只能
-   省投影计算。
+一次推理 = 一次 encoder 前向(随音频长度增长)+ N 步 decoder 自回归解码。
+关键在 decoder 每步的实际计算量极小——每步只处理 1 个新 token,16 层各做
+3 个 `Linear(1280→1280)` 投影 + 2 个 SDPA + FFN,batch 只有 3。这种
+"小计算、大步数"的负载,**瓶颈往往不在算力而在每步的固定开销**(kernel
+发射、host 同步、内存搬运),而这正是本轮砍的东西:
 
-4. **`log(softmax(x)+1e-10)` → 融合的 `logSoftmax`**(MLXNN 里有现成的)。
+- **KV gather(已砍)**:原实现每步对 16 层 × K/V 共 32 个
+  `[3, 20, T, 64]` fp32 张量做 `take` 重排。单个张量 T=100 时约 1.5MB,
+  每步合计 ~49MB,且随 T 线性增长,N 步累计是 O(N²) 的拷贝(N=100 时
+  量级约 2.5GB 纯搬运)。beam=3 + 自信的模型,绝大多数步顺序不变 →
+  几乎全部白搬。这解释了 noisy_audio 单文件 5.9x。
+- **KV concat(仍在)**:每步 `concatenated([cache, new], axis: 2)` 同样是
+  O(N²) 拷贝,量级与 gather 相当——这是剩余最大的已知浪费,对应后续
+  候选第 1 条(预分配 buffer + slice 写入)。
+- **每步 2 次 host 同步**:`topScores.asArray` + `topTokenValues.asArray`
+  (Swift 侧要排序选候选,绕不开,但两次同步发生在同一次 eval 后,代价可控)。
+- **一次性成本**:位置编码建表(init 时 5000×1280 标量循环,加载 1.8s→1.3s
+  的主因)、cross-KV 投影(16 层 × 2 个 Linear 作用在 `[3, T_enc, 1280]`
+  上,先投影后 tile 省掉 2/3 计算)。
 
-5. **encoder attention 去掉 4 次多余 transpose**:rel-pos bias 直接在
-   `[B, H, T, dK]` 布局下加(reshape 成 `[1, H, 1, dK]`)，不用转来转去。
+结论:2.6x 里没有一项是"让 GPU 算得更快",全是**消灭搬运、同步和重复
+计算**。这类模型进一步优化也应沿这个方向,而不是去抠 kernel。
 
-6. **fbank 的 mel 滤波器组 + 汉明窗缓存为静态常量**(`FireRedASR2Audio.swift`)
-   原来每次 `generate` 都跑 Swift 循环重建(257×80 双重循环)。静态 `MLXArray`
-   非 Sendable，需要 `nonisolated(unsafe)`。
+### 1. 位置编码向量化(加载 1.8s → 1.3s 的主因)
 
-### 顺带发现并修复的正确性 bug
+encoder 的 rel-pos 表是 `[1, 2*maxLen-1, dModel]`(5000×1280),decoder 的
+abs-pos 表是 `[1, maxLen, dModel]`。原实现在 init 里用 Swift 双重循环逐元素
+算 sin/cos,填 ~51MB 的 `[Float]` 再 reshape:
 
-**`topK` 的 2D 分支用错了 gather 语义**:`take(x, indices, axis: -1)` 在 MLX
-里对 2D 索引是展开成 `[B, B, k]`(索引不随行绑定)，导致 beam>1 时所有候选
-token 都拿 beam 0 那行的分数打分。正确做法是 `takeAlong`。
-beam=1 恰好正确所以单 beam 没事;默认 beamSize=3 一直踩着。
-实测修复后真实模型转写不变(top token 优势明显时 bug 不影响结果),toy 模型
-上行为已纠正并钉死在测试里。
+```swift
+// Before:FireRedASR2RelPositionalEncoding.init
+for position in 0..<maxLen {
+    for i in 0..<halfDim {
+        let value = Float(position) * divTerm[i]
+        let posBase = position * dModel + 2 * i
+        positive[posBase] = sin(value)
+        positive[posBase + 1] = cos(value)
+        negative[posBase] = sin(-value)
+        negative[posBase + 1] = cos(-value)
+    }
+}
+// 之后还要再跑两轮循环把 positive/negative 按行序 merge
+```
+
+改成"偏移向量 × divTerm 向量"的外积,一次图求值出整张表:
+
+```swift
+// After:行序 = 正偏移 maxLen-1...0,然后负偏移 -1...-(maxLen-1)
+let angles = MLXArray(offsets).expandedDimensions(axis: 1)
+    * divTerm.expandedDimensions(axis: 0)
+var encoding = MLX.stacked([MLX.sin(angles), MLX.cos(angles)], axis: -1)
+    .reshaped([2 * maxLen - 1, 2 * halfDim])
+if 2 * halfDim != dModel {
+    // 奇数 dModel:最后一列保持为 0,逐位复刻原循环"最后一列不写"的行为
+    let zeroColumn = MLXArray.zeros([2 * maxLen - 1, dModel - 2 * halfDim], type: Float.self)
+    encoding = MLX.concatenated([encoding, zeroColumn], axis: -1)
+}
+self.pe = encoding.expandedDimensions(axis: 0)
+```
+
+要点:`stacked([sin, cos], axis: -1)` 再 reshape 正好复现交错布局;奇数
+dModel 补零列是为了和原实现逐位一致(行为固化测试会校验)。
+
+### 2. beam 顺序不变时跳过 KV cache gather(收益最大的一项)
+
+原实现每个 decode step 结尾都对 tokens 和 16 层 decoder KV cache 按
+`beamIndices` 做 `take` 重排:
+
+```swift
+// Before:beamSearch 循环尾部,每步无条件执行
+tokens = take(tokens, beamIndices, axis: 0)
+caches = caches.map { cache in
+    cache.map {
+        FireRedASR2DecoderKVCache(
+            keys: take($0.keys, beamIndices, axis: 0),
+            values: take($0.values, beamIndices, axis: 0)
+        )
+    }
+}
+```
+
+但 beam search 大多数步的最优顺序其实没变,此时这些 gather 是纯开销。
+加一个在 host 侧几乎零成本的 identity 检查:
+
+```swift
+// After
+let beamOrderChanged = chosen.enumerated().contains { $0.element.beamIndex != $0.offset }
+if beamOrderChanged {
+    let beamIndices = MLXArray(chosen.map { Int32($0.beamIndex) })
+    tokens = take(tokens, beamIndices, axis: 0)
+    caches = caches.map { /* 同上 gather */ }
+}
+```
+
+收益:长解码效果极大,noisy_audio(10s)单文件 25.1s → 4.2s(**5.9x**)。
+教训:**先找"每步都在做但经常没必要做"的工作**,往往比微 kernel 优化
+收益大得多。
+
+### 3. cross-attn K/V 先投影再 tile
+
+beam search 里所有 beam 共享同一份 encoder 输出。原实现先把 encoder 输出
+tile 成 beamCount 份,再对每份做 16 层 K/V 投影——beamCount 倍的冗余
+矩阵乘:
+
+```swift
+// Before
+let expandedEncoder = beamCount > 1
+    ? MLX.repeated(encoderOutput, count: beamCount, axis: 0)
+    : encoderOutput
+let crossKV = crossAttnKV(encoderOutput: expandedEncoder)
+```
+
+改成 batch=1 投影一次,再 tile 投影结果:
+
+```swift
+// After
+var crossKV = crossAttnKV(encoderOutput: encoderOutput)
+if beamCount > 1 {
+    crossKV = crossKV.map {
+        (keys: MLX.repeated($0.keys, count: beamCount, axis: 0),
+         values: MLX.repeated($0.values, count: beamCount, axis: 0))
+    }
+}
+```
+
+**注意:MLX 的 SDPA 不支持 batch 维广播**(K/V 的 batch 必须等于 Q,C++
+层直接抛错),所以 tile 这步省不掉,只能把"tile 后投影"换成"投影后
+tile",省掉的是投影计算而不是显存。
+
+### 4. 融合 logSoftmax
+
+```swift
+// Before:三个逐元素 kernel + 数值 hack
+var stepScores = MLX.log(softmax(logits / MLXArray(softmaxSmoothing), axis: -1) + MLXArray(Float(1e-10)))
+// After:MLXNN 现成的融合实现,更快且数值更稳
+var stepScores = logSoftmax(logits / MLXArray(softmaxSmoothing), axis: -1)
+```
+
+### 5. encoder attention 去掉 4 次多余 transpose
+
+rel-pos bias 加法原来要在 `[B, T, H, d]` ↔ `[B, H, T, d]` 之间来回转:
+
+```swift
+// Before
+let qTransposed = qProj.transposed(0, 2, 1, 3)
+let qWithBiasU = (qTransposed + posBiasU).transposed(0, 2, 1, 3)
+let qWithBiasV = (qTransposed + posBiasV).transposed(0, 2, 1, 3)
+```
+
+per-head bias 直接在目标布局下广播相加即可,数学等价:
+
+```swift
+// After:bias reshape 成 [1, nHead, 1, dK],一次加法搞定
+let qWithBiasU = qProj + posBiasU.reshaped([1, nHead, 1, dK])
+let qWithBiasV = qProj + posBiasV.reshaped([1, nHead, 1, dK])
+```
+
+### 6. fbank 的 mel 滤波器组 + 汉明窗缓存为静态常量
+
+`FireRedASR2Audio.extractFbank` 原来每次 `generate` 都用 Swift 双重循环
+(257×80)重建 mel 滤波器组和汉明窗。改成静态缓存,并在使用点加参数守卫,
+非标准参数回退原路径:
+
+```swift
+// After:FireRedASR2Audio
+nonisolated(unsafe) private static let sharedWindow = hammingWindow(size: frameLength, periodic: false)
+nonisolated(unsafe) private static let sharedMelBank = melFilters(...)
+
+// 使用点:参数与缓存键一致才用缓存,否则现场计算(语义不变)
+let window = winLength == Self.frameLength
+    ? Self.sharedWindow
+    : hammingWindow(size: winLength, periodic: false)
+```
+
+### 顺带发现并修复的正确性 bug:topK 的 take/takeAlong 语义
+
+`topK` 的 2D 分支原来用 `take(x, indices, axis: -1)`。MLX 里 `take` 对 2D
+索引是**展平后广播到所有行**——索引不随行绑定,导致 beam>1 时所有候选
+token 都拿 beam 0 那行的分数打分:
+
+```swift
+// Before(语义错误)
+return (take(x, topIndices, axis: -1), topIndices)
+// After:takeAlong 把索引行绑定到对应输入行
+return (takeAlong(x, topIndices, axis: -1), topIndices)
+```
+
+beam=1 恰好正确所以单 beam 没事;默认 beamSize=3 一直踩着。实测修复后
+真实模型转写不变(top token 优势明显时 bug 不影响最终结果),toy 模型上
+行为已纠正并钉死在测试里(`topKReturnsTopValuesDescending` 的 2D 断言:
+`[[0.1,2.5,-1.0,3.3],[1.1,-2.0,4.0,0.0]]` 取 k=2,修复前会全取第一行)。
+教训:**beam=1 能跑通不代表 beam>1 对,边界维度要用 toy 模型单独钉**。
+
+### 固化的测试(`FireRedASR2Tests` 新增 5 个)
+
+- `encoderRelPositionalEncodingMatchesFormula` / `decoderPositionalEncodingMatchesFormula`:
+  逐元素对照公式(容差 1e-5),校验行序和切片语义。
+- `topKReturnsTopValuesDescending`:1D 降序 + 2D 每行独立 topK(修复的关键固化)。
+- `beamSearchMatchesBaselineOutput`:seed 42 的 toy 模型 beamSize=3,断言完整
+  token 序列精确等于 `[3, 3, 1, 14, 9, 4, 4, 4]`(注释注明修复前为
+  `[3, 3, 3, 3, 3, 3, 4, 4]`),confidence 逐值匹配基线。
+- `fbankValuesMatchBaseline`:440Hz 正弦波,首末行采样值与优化前基线 1e-4 内一致。
 
 ### 放弃/未做的项
 
 - **KV cache 预分配 buffer**(每步 concat 是 O(T²) 拷贝):Whisper 那边已有
-  同款实现可借鉴，但 FireRed 这波收益已经够大，改动偏大留给下次。
-- **argPartition 替代 argSort**:topK 对 8667 词表全排序，但 GPU 上单 kernel
-  开销本来就小，argPartition 收益不确定，没赌。
-- **finished beam 提前踢出 batch**:实现复杂度高，收益取决于提前结束频率。
+  同款实现可借鉴(`WhisperLayerCache` 的 slice-assignment),但 FireRed 这波
+  收益已经够大,改动偏大留给下次。
+- **argPartition 替代 argSort**:topK 对 8667 词表全排序,但 GPU 上单 kernel
+  开销本来就小,argPartition 收益不确定,没赌。
+- **finished beam 提前踢出 batch**:实现复杂度高,收益取决于提前结束频率。
 - encoder rel-pos attention 换 SDPA:score 是 `AC + relShift(BD)` 两项之和,
-  拆不成单个 QK^T,BD 本来就要物化，换了也省不了。
+  拆不成单个 QK^T,BD 本来就要物化,换了也省不了。
 
 ---
 
 ## 二、Whisper(RTF 0.123 → 0.105)
 
-Whisper 起点比 FireRed 高(上个 commit 已做过一轮：预分配 KV buffer、
-cross-KV 缓存、SDPA、mel 缓存、混合量化加载),剩余空间小。
+提交 `ab2f357`,主文件
+`Sources/MLXAudioSTT/Models/Whisper/WhisperModel.swift`、`WhisperAudio.swift`。
 
-### 已落地的优化
+Whisper 起点比 FireRed 高(上个 commit `49ca656` 已做过一轮:预分配 KV
+buffer、cross-KV 缓存、SDPA、mel 缓存、混合量化加载),剩余空间小,本轮
+收益主要来自 decode 循环里的每步固定开销。
 
-1. **suppression mask per-chunk 预计算**(主要收益):原来每个 decode step
-   都新建 2~3 个 51865 长度的 `[Float]` mask + 对应 kernel,而 mask 在整个
-   chunk 内固定。现在只建两个(首步含 `beginSuppressTokens`、后续步不含),
-   循环里每步一次加法。删除了 `suppressLogits`/`suppressFromIndex`。
-2. **STFT Hann 窗缓存**(与 mel filterbank 同款静态缓存)。
-3. **`whisperSinusoids` 向量化**(mlx-whisper 格式 checkpoint 加载时的
-   1500×640 次 sin/cos 循环)。
+### 1. suppression mask per-chunk 预计算(主要收益)
+
+原来每个 decode step 都新建 2~3 个 51865 长度的 `[Float]` mask 再转
+MLXArray 做加法,而 mask 在整个 chunk 内是固定的:
+
+```swift
+// Before:循环内每步调用,每次新建 vocab 长度数组
+for step in 0..<maxTokens {
+    var stepLogits = logits
+    if step == 0, !beginSuppress.isEmpty {
+        stepLogits = suppressLogits(stepLogits, ids: beginSuppress)
+    }
+    if !suppress.isEmpty {
+        stepLogits = suppressLogits(stepLogits, ids: suppress)
+    }
+    stepLogits = suppressFromIndex(stepLogits, fromIndex: tokenizer.timestampBeginId)
+    ...
+}
+```
+
+改成循环前只建两个 mask(首步含 `beginSuppressTokens`、后续步不含),
+循环体内每步只剩一次张量加法;两个旧私有方法合并为一个
+`static func suppressionMask`(放开访问级别以便测试):
+
+```swift
+// After:chunk 开头预计算
+let stepMask: MLXArray? = suppress.isEmpty && tokenizer.timestampBeginId >= vocabLength
+    ? nil
+    : Self.suppressionMask(length: vocabLength, ids: suppress,
+                           fromIndex: tokenizer.timestampBeginId)
+let firstStepMask: MLXArray? = Self.suppressionMask(
+    length: vocabLength, ids: suppress + beginSuppress,
+    fromIndex: tokenizer.timestampBeginId)
+
+for step in 0..<maxTokens {
+    var stepLogits = logits
+    if step == 0 {
+        if let firstStepMask { stepLogits = stepLogits + firstStepMask }
+    } else if let stepMask {
+        stepLogits = stepLogits + stepMask
+    }
+    ...
+}
+```
+
+语义注意:旧逻辑 timestamp 截断(`suppressFromIndex`)无条件执行;新逻辑
+把它合并进 mask,且无需任何抑制时 `stepMask` 为 `nil`,连加法都省掉——
+行为等价。
+
+### 2. STFT Hann 窗缓存
+
+`logMelSpectrogram` 每次调用都算一遍 Hann 窗,而窗只依赖固定的
+`WhisperAudioConfig.nFft`。提为静态惰性常量(与已有的 mel filterbank 缓存
+`filterCache` 并列;`static let` 惰性初始化一次,不需要锁):
+
+```swift
+// After:WhisperAudio
+nonisolated(unsafe) private static let hannWindow: MLXArray = {
+    let nIdx = MLXArray(0..<WhisperAudioConfig.nFft).asType(.float32)
+    return 0.5 * (1.0 - cos((2.0 * Float.pi * nIdx) / Float(WhisperAudioConfig.nFft)))
+}()
+```
+
+### 3. `whisperSinusoids` 向量化(加载 1.4s → 1.2s 的主因)
+
+mlx-whisper 格式 checkpoint 加载时要现场算正弦位置编码,原来是
+1500×512 次逐元素 Swift sin/cos 循环。改成外积一次算完:
+
+```swift
+// After
+let positions = MLXArray((0..<length).map { Float($0) })
+let angles = positions.expandedDimensions(axis: 1)
+    * MLXArray(invTimescale).expandedDimensions(axis: 0)
+// Whisper 布局:前半通道 sin、后半通道 cos(不是交错!)
+return MLX.concatenated([MLX.sin(angles), MLX.cos(angles)], axis: -1)
+```
 
 ### 重要教训:encoder 变长输入不可行(已回退)
 
 **尝试**:Whisper 所有参考实现都把音频 zero-pad 到 30s 再送 encoder,1.5s
 的音频也跑满 1500 帧。改成按实际长度跑(encoder 结构完全支持变长),短音频
-encoder 工作量降 10~20 倍。
+encoder 工作量降 10~20 倍,看起来是白捡的优化。
 
 **结果**:bench 直接打脸——decoder 失去 padded 帧上下文后**不发射 EOT,
 陷入重复循环**("intention intention intention ..." 跑满 maxTokens),整体
 RTF 反而从 0.123 劣化到 0.307。30s padding 是 Whisper 训练范式的一部分,
 是 load-bearing 的,whisper.cpp / faster-whisper 都留着它不是没道理。
 
-结论写进了 `padOrTrimToWindow` 注释和两个 README，避免后人再试。
+结论写进了 `padOrTrimToWindow` 注释和两个 README,避免后人再试。
+教训:**"结构上支持"不等于"语义上支持"——训练时的输入分布就是模型
+契约的一部分,打破它之前必须有 bench 兜底。**
+
+### 固化的测试(`WhisperTests`)
+
+- `logMelSpectrogramValuesMatchBaseline`:440Hz 正弦波,形状 `[80, 100]`,
+  首/末列采样值与优化前基线 1e-5 内一致(钉死 Hann 窗缓存后数值不变)。
+- `suppressionMaskMarksIdsAndCutoff`:固化和并后 mask 的语义(指定 id 与
+  `fromIndex` 截断都置 -1e9,`fromIndex: nil` 时只标 id)。
+- `whisperSinusoidsMatchFormula`:逐元素对照公式 1e-6,并确认"前半 sin、
+  后半 cos"布局。
 
 ---
 
 ## 三、Parakeet(RTF 持平——本来就够快)
 
-起点是三个模型里最高的：编译融合的 TDT decode step(整个 step 一张
-`compile` 图)、可选编译 encoder、hybrid 批解码、bf16 计算、SDPA + additive
-mask 的 rel-pos 技巧都已就绪。本轮只做清理性质的小项:
+提交 `8e7edf7`,主文件
+`Sources/MLXAudioSTT/Models/Parakeet/ParakeetAudio.swift`、
+`ParakeetModel.swift`、`Sources/MLXAudioSTT/Models/Nemo/NemoAttention.swift`。
 
-1. **`NemoRelPositionalEncoding.calculatePE` 向量化**(9999×512 次 Swift 循环
-   → 外积 + sin/cos)。NeMo 系共享,Canary/NemotronASR 同款受益。
-2. **`ParakeetAudio` 的 window/melFilters 缓存**:原来每次调用重建,
-   `generateStream` 是 5s chunk——每 5 秒音频重建一次 mel 滤波器组。
-3. **CTC 变体解码逐帧 `.item()` → 一次 `asArray`**:30s 音频省 ~375 次 GPU
-   同步。**只影响 CTC 变体**(FastConformer-CTC 类),parakeet-tdt 不走此路。
-4. **加载合并 cast**:原来 fp32 全量 `update` 一遍、再整体 cast bf16 第二遍;
-   现在加载时直接 cast,2.5GB 权重只过一遍。
+起点是三个模型里最高的:编译融合的 TDT decode step(整个 step 一张
+`compile` 图)、可选编译 encoder、hybrid 批解码、bf16 计算、SDPA +
+additive mask 的 rel-pos 技巧都已就绪。本轮只做清理性质的小项。
 
-**结果:热缓存公平对比 RTF 0.0123 → 0.0122,持平。** 收益在 bench 覆盖不到
-的路径(流式 chunk、CTC 变体、NeMo 系加载)。改动行为不变、测试钉死,属于
-"值得留着的清理",不是性能故事。
+### 1. `ParakeetAudio` 的 window/melFilters 参数键控缓存
+
+原来每次 `logMelSpectrogram` 调用都用标量循环重建窗和 mel 滤波器组;
+`generateStream` 是 5s chunk——**每 5 秒音频重建一次**。与 FireRed/Whisper
+的"固定参数静态常量"不同,这里 config 可变,所以用参数字符串做 key 的
+字典缓存 + `NSLock`:
+
+```swift
+// After
+private static let cacheLock = NSLock()
+nonisolated(unsafe) private static var windowCache: [String: MLXArray] = [:]
+nonisolated(unsafe) private static var melFilterCache: [String: MLXArray] = [:]
+
+private static func cachedMelFilters(sampleRate: Int, nFft: Int, nMels: Int) -> MLXArray {
+    let key = "\(sampleRate)-\(nFft)-\(nMels)"
+    cacheLock.lock()
+    defer { cacheLock.unlock() }
+    if let cached = melFilterCache[key] { return cached }
+    let filters = melFilters(sampleRate: sampleRate, nFft: nFft, nMels: nMels,
+                             norm: "slaney", melScale: .slaney)
+    melFilterCache[key] = filters
+    return filters
+}
+```
+
+缓存模式的三种形态,按场景选:参数固定 → `static let`;参数固定但要守卫
+→ 静态常量 + 使用点回退(FireRed);参数可变 → 键控字典 + 锁(本例)。
+
+### 2. `NemoRelPositionalEncoding.calculatePE` 向量化
+
+与 FireRed 同款问题:init 时 `rows × dModel/2` 次标量 sin/cos(9999×512)。
+NeMo 系共享此类型,**Canary / NemotronASR 同款受益**。改法同样是外积 +
+交错 reshape + 奇数 dModel 补零列,注意它的 divTerm 定义是
+`exp(-2i * log(10000)/dModel)`,与 FireRed 的指数底略有差别,向量化时
+别抄错。
+
+### 3. CTC 变体解码:逐帧 `.item()` → 一次 `asArray`
+
+```swift
+// Before:featLen 次 GPU→host 同步
+let ids: [Int] = (0..<featLen).map { bestTokens[$0].item(Int.self) }
+// After:整行一次取回
+let ids = bestTokens.asArray(Int32.self).map(Int.init)
+```
+
+30s 音频省 ~375 次 GPU 同步。**只影响 CTC 变体**(FastConformer-CTC 类),
+parakeet-tdt 不走此路,所以 bench 上看不到。
+
+### 4. 加载合并 cast:2.5GB 权重只过一遍
+
+原来 fp32 全量 `update` 写进模型一遍,再遍历全部参数 cast bf16 写第二遍:
+
+```swift
+// Before:两遍
+try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+let casted = Dictionary(uniqueKeysWithValues: model.parameters().flattened().map { key, value in
+    guard value.dtype.isFloatingPoint, value.dtype != computeDType else { return (key, value) }
+    return (key, value.asType(computeDType))
+})
+try model.update(parameters: ModuleParameters.unflattened(casted), verify: .noUnusedKeys)
+```
+
+改成 sanitize 之后、`update` 之前直接 cast:
+
+```swift
+// After:一遍
+var sanitized = sanitize(weights: weights, variant: model.variant)
+if computeDType != .float32 {
+    for (key, value) in sanitized
+    where value.dtype.isFloatingPoint && value.dtype != computeDType {
+        sanitized[key] = value.asType(computeDType)
+    }
+}
+try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+```
+
+行为等价性:非浮点张量(uint32 打包的量化权重)原样透传;量化 scales
+落到 computeDType 的结果与旧的加载后 cast 完全一致。
+
+**结果:热缓存公平对比 RTF 0.0123 → 0.0122,持平。** 收益在 bench 覆盖
+不到的路径(流式 chunk、CTC 变体、NeMo 系加载)。改动行为不变、测试钉死,
+属于"值得留着的清理",不是性能故事。
+
+### 固化的测试
+
+- `melValuesMatchBaseline`(ParakeetSTTTests):真实 parakeet-tdt 预处理配置,
+  440Hz 正弦波 log-mel 首/末行采样值与优化前基线 1e-4 内一致。
+- `nemoRelPositionalEncodingMatchesFormula`:逐元素对照闭式公式 1e-5,并校验
+  `callAsFunction` 的中心切片语义。
 
 ### 测量陷阱:Metal PSO 预热(重要教训)
 
-首轮 before bench 跑出 RTF 0.0519,其中首个文件的 2.72s 里约 2.4s 是 **Metal
-PSO(pipeline state)首次编译**——系统级缓存、跨进程共享,新 metallib 的第一次
-运行必付。stash 重测热缓存基线后 before 变成 0.0123,与 after 持平。
+首轮 before bench 跑出 RTF 0.0519,其中首个文件的 2.72s 里约 2.4s 是
+**Metal PSO(pipeline state)首次编译**——系统级缓存、跨进程共享,新
+metallib 的第一次运行必付。stash 重测热缓存基线后 before 变成 0.0123,
+与 after 持平。
+
 **教训:bench 对比必须在同一 metallib 下先暖机一轮,或丢弃首轮数据,
-否则会把 PSO 编译误算成优化收益(差点误报 4 倍)。**
+否则会把 PSO 编译误算成优化收益(差点误报 4 倍)。** 凡是"重新构建了
+metallib 之后第一次跑"的数据都不可作为基线。
 
 ---
 
-## 四、方法论(可复用)
+## 四、反复出现的优化模式(模式清单)
+
+三轮下来,真正生效的就这几类,以后接手新模型可以按这个清单过一遍:
+
+1. **静态表向量化/缓存**:位置编码、mel 滤波器组、窗函数——凡"常量参数
+   的纯函数 + Swift 标量循环"必有收益(加载时间或每次调用)。
+2. **砍掉循环体内的每步固定开销**:suppression mask、KV gather 这类"每步
+   都在建/排一样的东西"。先问"这个值整个循环内变不变",不变就提到循环外;
+   再问"这一步经常是不是恒等操作",是就加廉价的 identity 检查跳过。
+3. **减少 GPU→host 同步次数**:逐元素 `.item()` 换成一次 `asArray`;
+   host 侧能做的判断(beam 顺序是否变了)不要下到 GPU。
+4. **先算后复制,不要先复制后算**:beam tile vs 投影的顺序;加载路径上
+   cast vs update 的顺序。数据量小的阶段做完变换再放大数据。
+5. **用融合 kernel 替代逐元素链**:`log(softmax(x)+eps)` → `logSoftmax`;
+   顺便消除数值 hack。
+6. **消除布局往返**:transpose 来去往往是历史遗留,确认目标布局下能广播
+   就直接在目标布局算。
+7. **正确性红线**:转写逐字一致是判据;`take` vs `takeAlong`、sin/cos 布局
+   (交错 vs 前后段)、奇数维度补零这类语义细节,靠 capture-and-pin 测试钉死。
+
+## 五、方法论(可复用)
 
 1. **行为固化测试先行(capture-and-pin)**:先用 `print` + 占位断言跑一轮
-   抓到基线值，再钉进 `#expect`。本次固化了：位置编码公式、fbank/log-mel
-   数值、topK 语义、beam search 完整输出。优化改动必须保持这些测试绿。
+   抓到基线值,再钉进 `#expect`。本次固化了:位置编码公式、fbank/log-mel
+   数值、topK 语义、beam search 完整输出、suppression mask 语义。优化改动
+   必须保持这些测试绿;修 bug 改变行为时,显式更新基线并在注释里记旧值。
 2. **真机 bench 前后对比**:`git stash` → 构建 bench → 跑 → `stash pop` →
    重建 → 再跑。判定标准:**转写文本逐字一致 + RTF 下降**;文本漂移的优化
-   (如 Whisper 变长)直接回退。
+   (如 Whisper 变长)直接回退。注意先暖机排除 Metal PSO 编译(见第三节)。
 3. **单元测试命令**(Xcode 16.4 / Swift 6.1):
    ```bash
    xcodebuild test -scheme MLXAudio-Package -destination 'platform=macOS' \
@@ -156,14 +537,87 @@ PSO(pipeline state)首次编译**——系统级缓存、跨进程共享,新 met
    `@main` 的 async main 是 MainActor 隔离,跨隔离返回非 Sendable 类型会报错
    (本次给 `LoadedSTSModel` 补了 `@unchecked Sendable`)。
 
-## 五、后续候选(按预期收益排序)
+## 六、后续候选(按预期收益排序)
 
-1. **FireRedASR2 KV cache 预分配 buffer**(参照 `WhisperLayerCache` 的
-   slice-assignment 实现),消掉每步 concat 的 O(T²) 拷贝。
+1. ~~FireRedASR2 KV cache 预分配 buffer~~ **已完成(2026-08-18),见第八节。**
 2. **FireRedASR2 finished beam 提前踢出 batch**。
-3. Whisper: 运行时层面已没有明显空间,再往下就是量化部署(工具已就绪:
+3. Whisper:运行时层面已没有明显空间,再往下就是量化部署(工具已就绪:
    encoder int8 + decoder int4,embed_tokens 也要量化——它是解码每步最大的
    权重传输)。
-4. Parakeet: 推理侧已榨干(int8 RTF 0.0088 = 114x 实时);若还要压加载时间,
+4. Parakeet:推理侧已榨干(int8 RTF 0.0088 = 114x 实时);若还要压加载时间,
    可以 profile 一遍 `fromDirectory` 看 safetensors 读取和 `compile` 首 trace
    的分布。
+
+---
+
+## 七、greedy(beam=1)vs beam=3 实测(2026-08-18)
+
+问题:FireRedASR2 换 greedy 会不会更快?给 `tools/firered-export/bench`
+加了 `--beam N` 参数(`--beam 1` 时改走 `FireRedASR2Model.generate(audio:beamSize:)`)
+做了实测。
+
+**测量方法**:每个文件独立进程跑(避免批内顺序/热状态干扰),beam3/beam1
+各 2 轮取中位数。fp32 `mlx-community/FireRedASR2-AED-mlx`,同上文 64.9s 测试集。
+
+| 文件 | 时长 | beam3 RTF | beam1 RTF | 加速 | 文本 |
+|---|---|---|---|---|---|
+| conversational_a | 13.3s | 0.191 | 0.102 | 1.87x | 逐字一致 |
+| false-turn | 10.2s | 0.143 | 0.092 | 1.56x | 逐字一致 |
+| intention | 1.5s | 0.175 | 0.107 | 1.63x | 逐字一致 |
+| multi_speaker | 30.0s | 0.161 | 0.095 | 1.69x | 逐字一致 |
+| noisy_audio | 10.0s | 0.100 | 0.093 | 1.08x | 逐字一致 |
+| **整体** | 64.9s | **0.156** | **0.096** | **1.62x** | 5/5 一致 |
+
+结论:
+
+1. **greedy 整体快 ~1.6x,不是 3x。** decode batch 3→1 让每步计算和 KV
+   concat 搬运 ÷3,但每步 kernel 发射次数和 2 次 host 同步不变,encoder
+   也完全是公共成本——固定开销决定了收益上限。
+2. **解码占比越高的文件收益越大**(conversational_a 78 token → 1.87x);
+   解码短、encoder 占大头的文件几乎无感(noisy_audio 43 token 但 encoder
+   只有 250 帧、decode 也短 → 1.08x;它 beam3 本来就快,0.100)。
+3. **本测试集上转写 5/5 逐字一致、解码步数完全相同**——这套音频上 beam
+   没有纠错贡献。但样本只有 5 个,噪声/多人/口音更复杂的真实数据上
+   beam=3 的 WER 优势可能才体现;换 greedy 前应拿目标场景数据回归。
+4. 注意 beam=1 完全绕开了 beam 重排/topK 路径,刚修的 `takeAlong` bug
+   只在 beam>1 时才有意义。
+
+**测量教训(又一条)**:批量连跑时最后一个文件出现 15~20x 的离谱离群值
+(noisy_audio 在批末跑出 36s,单独跑/排第一只要 1.7s;intention 也有
+0.10↔0.35 的漂移),疑似进程内热状态/显存分配器累积效应,未定位。
+**批式 bench 的尾部文件数据不可尽信;有离群值时用独立进程 + 中位数复测。**
+
+---
+
+## 八、FireRedASR2 KV buffer 预分配(2026-08-18)
+
+把第一节"成本结构"里标记的剩余最大浪费——每步 `concatenated([cache, new])`
+的 O(N²) 拷贝——干掉了。实现完全照搬 `WhisperLayerCache` 的成熟范式:
+
+- 新增 internal `FireRedASR2DecoderKVBufferCache`:预分配
+  `[B, nHead, capacity, dK]` 零 buffer + `length` 有效前缀;capacity =
+  `maxDecode + 1`(beamSearch 开头已算出),容量不足时倍增扩容兜底。
+- 每步 slice 赋值写入新 K/V(`buf[0..., 0..., len..<len+1, 0...] = newK`),
+  SDPA 只取有效前缀,不再整段拷贝。
+- 保留"beam 顺序不变跳过 gather";顺序真变时只对**有效前缀** `take` 后写回,
+  不动整段 capacity。
+- 公共 API(`FireRedASR2DecoderKVCache`、`decodeOneStep`)原样保留,
+  新路径只在 beamSearch 内部使用。
+
+**验证**:钉死测试 `beamSearchMatchesBaselineOutput` 原样通过(断言未改);
+新增 `bufferCacheMatchesConcatCache` 逐步对比两条路径 logits < 1e-5(并故意
+用小 capacity 覆盖扩容分支),FireRedASR2Tests 12/12。bench 5/5 文本与
+gen_tokens 逐字一致。
+
+**收益**:端到端 beam1 总耗时 -16%(7.4s → 6.2s);beam3 端到端数字被
+机器节流噪声淹没,决定性证据来自进程内 ABBA 交错微基准(真实规格 16 层、
+141 步):4/4 轮 buffer 全胜,decode-only min -6%、最佳轮 -20%。量级符合
+预期:beam3、141 步下 concat 拷贝约 4.9GB,摊到 ~28ms/步的解码里省
+1-2ms/步;音频越长、beam 越大,收益越明显。
+
+**测量教训(第三条,关于这台机器)**:节流严重且恢复慢——同一二进制同一
+文件,进程内第二次解码起 RTF 从 0.18 跳到 1.5+(8x),sleep 90-120s 也不能
+完全恢复,导致跨进程 A/B 先后手偏差极大(一度出现"优化后全面更慢"的假象)。
+**这台机器上只有两种测量可信:同进程 ABBA 交错微基准,和同位置批式对比;
+跨进程先后跑的 A/B 不可信。** 加上前两条(PSO 预热、批末离群值),bench
+方法论在这台机器上已经是"先怀疑数据,再相信数据"。

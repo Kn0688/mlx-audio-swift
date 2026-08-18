@@ -7,28 +7,41 @@ func err(_ s: String) {
     FileHandle.standardError.write((s + "\n").data(using: .utf8)!)
 }
 
-// bench <model_dir_or_repo> <wav_dir> [out.jsonl]
+// bench <model_dir_or_repo> <wav_dir> [out.jsonl] [--beam N]
 // Loads the model once (local directory or HF repo id), transcribes every
 // .wav in wav_dir, writes per-file JSONL (file, seconds, audio_seconds, rtf,
 // text). Use it for fp32 baselines and quantized-vs-fp32 output comparison.
+// --beam N (FireRedASR2 only) overrides the default beam size of 3; N=1 is
+// greedy decoding.
 
 let args = CommandLine.arguments
 guard args.count >= 3 else {
-    err("usage: bench <model_dir_or_repo> <wav_dir> [out.jsonl]")
+    err("usage: bench <model_dir_or_repo> <wav_dir> [out.jsonl] [--beam N]")
     exit(1)
 }
 let modelArg = args[1]
 let wavDir = args[2]
-let outPath = args.count > 3 ? args[3] : nil
+var outPath: String? = nil
+var beamSize = 3
+var i = 3
+while i < args.count {
+    if args[i] == "--beam", i + 1 < args.count, let n = Int(args[i + 1]) {
+        beamSize = n
+        i += 2
+    } else {
+        outPath = args[i]
+        i += 1
+    }
+}
 
 do {
-    try await run(modelArg: modelArg, wavDir: wavDir, outPath: outPath)
+    try await run(modelArg: modelArg, wavDir: wavDir, outPath: outPath, beamSize: beamSize)
 } catch {
     err("FATAL: \(error)")
     exit(1)
 }
 
-func run(modelArg: String, wavDir: String, outPath: String?) async throws {
+func run(modelArg: String, wavDir: String, outPath: String?, beamSize: Int) async throws {
     let fm = FileManager.default
     let wavs = try fm.contentsOfDirectory(atPath: wavDir)
         .filter { $0.hasSuffix(".wav") }
@@ -63,7 +76,12 @@ func run(modelArg: String, wavDir: String, outPath: String?) async throws {
         let (sr, audio) = try loadAudioArray(from: url)
         let audioSecs = Double(audio.shape[0]) / Double(sr)
         let start = CFAbsoluteTimeGetCurrent()
-        let output = model.generate(audio: audio, generationParameters: params)
+        let output: STTOutput
+        if beamSize != 3, let frModel = model as? FireRedASR2Model {
+            output = frModel.generate(audio: audio, beamSize: beamSize)
+        } else {
+            output = model.generate(audio: audio, generationParameters: params)
+        }
         let secs = CFAbsoluteTimeGetCurrent() - start
         totalAudio += audioSecs
         totalSecs += secs
@@ -72,6 +90,7 @@ func run(modelArg: String, wavDir: String, outPath: String?) async throws {
             "seconds": secs,
             "audio_seconds": audioSecs,
             "rtf": secs / audioSecs,
+            "gen_tokens": output.generationTokens,
             "text": output.text,
         ]
         let data = try JSONSerialization.data(withJSONObject: record)
