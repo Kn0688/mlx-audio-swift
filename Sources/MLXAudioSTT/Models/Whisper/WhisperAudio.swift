@@ -4,6 +4,11 @@ import MLXAudioCore
 
 enum WhisperAudio {
     /// Pad or trim a 1D waveform to the 30 s window Whisper expects.
+    ///
+    /// Note: running the encoder on the audio's actual (shorter) frame count
+    /// instead of the zero-padded window was measured to break EOT emission —
+    /// the decoder falls into repetition loops without the padded-frame
+    /// context — so the full-window padding stays.
     static func padOrTrimToWindow(_ audio: MLXArray) -> MLXArray {
         let target = WhisperAudioConfig.chunkLengthSamples
         let n = audio.dim(0)
@@ -15,6 +20,13 @@ enum WhisperAudio {
     // Whisper only uses 80 or 128 mel bins; cache the filterbank per bin count.
     private static let filterCacheLock = NSLock()
     nonisolated(unsafe) private static var filterCache: [Int: MLXArray] = [:]
+
+    /// Hann window for the STFT; fixed by `WhisperAudioConfig.nFft`, so
+    /// compute once instead of on every `logMelSpectrogram` call.
+    nonisolated(unsafe) private static let hannWindow: MLXArray = {
+        let nIdx = MLXArray(0..<WhisperAudioConfig.nFft).asType(.float32)
+        return 0.5 * (1.0 - cos((2.0 * Float.pi * nIdx) / Float(WhisperAudioConfig.nFft)))
+    }()
 
     static func melFilters(nMels: Int) -> MLXArray {
         filterCacheLock.lock()
@@ -39,8 +51,7 @@ enum WhisperAudio {
         let nFft = WhisperAudioConfig.nFft
         let hop = WhisperAudioConfig.hopLength
 
-        let nIdx = MLXArray(0..<nFft).asType(.float32)
-        let window = 0.5 * (1.0 - cos((2.0 * Float.pi * nIdx) / Float(nFft)))
+        let window = Self.hannWindow
 
         let mono: MLXArray = audio.ndim > 1 ? audio.reshaped([-1]) : audio
         let padded = reflectPad(mono.asType(.float32), pad: nFft / 2)

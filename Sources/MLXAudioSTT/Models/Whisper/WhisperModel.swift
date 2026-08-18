@@ -226,6 +226,16 @@ public final class WhisperModel: Module, STTGenerationModel {
         let beginSuppress = generationConfig?.beginSuppressTokens ?? [tokenizer.endOfTextId]
         let suppress = generationConfig?.suppressTokens ?? []
 
+        // Suppression masks are constant for the whole chunk; build them once
+        // instead of allocating a vocab-length mask on every decode step.
+        let vocabLength = logits.dim(-1)
+        let stepMask: MLXArray? = suppress.isEmpty && tokenizer.timestampBeginId >= vocabLength
+            ? nil
+            : Self.suppressionMask(
+                length: vocabLength, ids: suppress, fromIndex: tokenizer.timestampBeginId)
+        let firstStepMask: MLXArray? = Self.suppressionMask(
+            length: vocabLength, ids: suppress + beginSuppress, fromIndex: tokenizer.timestampBeginId)
+
         let maxTokens = max(
             1,
             min(
@@ -236,13 +246,11 @@ public final class WhisperModel: Module, STTGenerationModel {
 
         for step in 0..<maxTokens {
             var stepLogits = logits
-            if step == 0, !beginSuppress.isEmpty {
-                stepLogits = suppressLogits(stepLogits, ids: beginSuppress)
+            if step == 0 {
+                if let firstStepMask { stepLogits = stepLogits + firstStepMask }
+            } else if let stepMask {
+                stepLogits = stepLogits + stepMask
             }
-            if !suppress.isEmpty {
-                stepLogits = suppressLogits(stepLogits, ids: suppress)
-            }
-            stepLogits = suppressFromIndex(stepLogits, fromIndex: tokenizer.timestampBeginId)
 
             let nextToken = sample(stepLogits, temperature: generationParameters.temperature)
             if nextToken == tokenizer.endOfTextId { break }
@@ -320,22 +328,18 @@ public final class WhisperModel: Module, STTGenerationModel {
         return categorical(scaled).item(Int.self)
     }
 
-    private func suppressLogits(_ logits: MLXArray, ids: [Int]) -> MLXArray {
-        if ids.isEmpty { return logits }
-        let length = logits.dim(-1)
+    /// Additive logit mask: `-1e9` at each suppressed token id and at every
+    /// index from `fromIndex` on, zero elsewhere. Precomputed once per chunk
+    /// and reused across decode steps.
+    static func suppressionMask(length: Int, ids: [Int], fromIndex: Int?) -> MLXArray {
         var mask = [Float](repeating: 0, count: length)
         for id in ids where id >= 0 && id < length {
             mask[id] = -1e9
         }
-        return logits + MLXArray(mask).asType(logits.dtype)
-    }
-
-    private func suppressFromIndex(_ logits: MLXArray, fromIndex: Int) -> MLXArray {
-        let length = logits.dim(-1)
-        if fromIndex >= length { return logits }
-        var mask = [Float](repeating: 0, count: length)
-        for i in fromIndex..<length { mask[i] = -1e9 }
-        return logits + MLXArray(mask).asType(logits.dtype)
+        if let fromIndex, fromIndex >= 0, fromIndex < length {
+            for i in fromIndex..<length { mask[i] = -1e9 }
+        }
+        return MLXArray(mask)
     }
 
     // MARK: - Loading
@@ -416,19 +420,20 @@ public final class WhisperModel: Module, STTGenerationModel {
         return sanitized
     }
 
-    private static func whisperSinusoids(length: Int, channels: Int) -> MLXArray {
+    static func whisperSinusoids(length: Int, channels: Int) -> MLXArray {
         precondition(channels % 2 == 0, "Whisper sinusoid channels must be even")
         let half = channels / 2
         let logTimescaleIncrement = log(10000.0) / Double(max(half - 1, 1))
-        var values = [Float](repeating: 0, count: length * channels)
-        for pos in 0..<length {
-            for i in 0..<half {
-                let scaledTime = Double(pos) * exp(-logTimescaleIncrement * Double(i))
-                values[pos * channels + i] = Float(sin(scaledTime))
-                values[pos * channels + half + i] = Float(cos(scaledTime))
-            }
+        var invTimescale = [Float](repeating: 0, count: half)
+        for i in 0..<half {
+            invTimescale[i] = Float(exp(-logTimescaleIncrement * Double(i)))
         }
-        return MLXArray(values).reshaped([length, channels])
+        let positions = MLXArray((0..<length).map { Float($0) })
+        let angles = positions.expandedDimensions(axis: 1)
+            * MLXArray(invTimescale).expandedDimensions(axis: 0)
+        // Whisper layout: sin in the first half of the channels, cos in the
+        // second (not interleaved).
+        return MLX.concatenated([MLX.sin(angles), MLX.cos(angles)], axis: -1)
     }
 
     private static func remapMlxWhisperKey(_ rawKey: String) -> String? {

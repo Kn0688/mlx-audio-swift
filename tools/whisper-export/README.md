@@ -111,3 +111,19 @@ Any layer whose checkpoint carries `<path>.scales` is instantiated as
 full precision. When `decoder_bits` differs from `encoder_bits`, the
 `quantize` tool automatically enumerates every quantized decoder layer path
 as a per-layer override in `config.json`.
+
+## Benchmark results
+
+fp32 `openai/whisper-medium`, Apple Silicon, 5 wavs / 64.9 s of 16 kHz audio:
+
+| | RTF | notes |
+|---|---|---|
+| before 2026-08 optimizations | 0.123 | |
+| after | 0.105 | ~15%; transcripts token-identical |
+
+The optimizations are runtime-only (per-chunk precomputed logit suppression
+masks, cached Hann window, vectorized sinusoid synthesis) — exported
+checkpoints benefit without re-exporting. Note: feeding the encoder the
+audio's actual frame count instead of the zero-padded 30 s window was tried
+and reverted — without the padded-frame context the decoder stops emitting
+EOT and falls into repetition loops.

@@ -4558,7 +4558,9 @@ struct WhisperTests {
 
     @Test func encoderFeaturesProduceCanonicalWindow() {
         // 5 s of zeros should still pad to the 30 s window and produce 3000
-        // mel frames — Whisper's encoder expects exactly that shape.
+        // mel frames — Whisper's encoder expects exactly that shape. Feeding
+        // the encoder the actual (shorter) frame count was measured to break
+        // EOT emission and cause repetition loops, so the padding stays.
         let audio = MLXArray.zeros([5 * 16000], type: Float.self)
         let features = WhisperAudio.encoderFeatures(audio: audio, nMels: 80)
         #expect(features.shape == [1, 3000, 80])
@@ -4571,6 +4573,58 @@ struct WhisperTests {
         let hidden = encoder(features)
         // Conv2 has stride 2, so 3000 -> 1500.
         #expect(hidden.shape == [1, config.maxSourcePositions, config.dModel])
+    }
+
+    @Test func logMelSpectrogramValuesMatchBaseline() {
+        // 1 s of 440 Hz sine; pins exact values so caching the Hann window
+        // and any refactoring of the framing math stay value-identical.
+        let count = 16000
+        let samples = (0..<count).map {
+            Float(sin(2.0 * Double.pi * 440.0 * Double($0) / 16000.0))
+        }
+        let mel = WhisperAudio.logMelSpectrogram(MLXArray(samples), nMels: 80)
+        #expect(mel.shape == [80, 100])
+        let col0 = mel[0..<4, 0].asArray(Float.self)
+        let colLast = mel[76..<80, mel.shape[1] - 1].asArray(Float.self)
+        // Baseline captured from the pre-optimization implementation.
+        let expectedCol0: [Float] = [1.1337938, 1.1371356, 1.1476684, 1.1583298]
+        #expect(zip(col0, expectedCol0).allSatisfy { abs($0 - $1) < 1e-5 })
+        #expect(colLast.allSatisfy { abs($0 - Float(-0.41128135)) < 1e-5 })
+    }
+
+    @Test func suppressionMaskMarksIdsAndCutoff() {
+        let mask = WhisperModel.suppressionMask(length: 10, ids: [2, 5], fromIndex: 8)
+        let values = mask.asArray(Float.self)
+        #expect(values[0] == 0)
+        #expect(values[1] == 0)
+        #expect(values[2] < -1e8)
+        #expect(values[5] < -1e8)
+        #expect(values[7] == 0)
+        #expect(values[8] < -1e8)
+        #expect(values[9] < -1e8)
+
+        let noCutoff = WhisperModel.suppressionMask(length: 4, ids: [1], fromIndex: nil)
+        let noCutoffValues = noCutoff.asArray(Float.self)
+        #expect(noCutoffValues[0] == 0)
+        #expect(noCutoffValues[1] < -1e8)
+        #expect(noCutoffValues[3] == 0)
+    }
+
+    @Test func whisperSinusoidsMatchFormula() {
+        let channels = 16
+        let length = 8
+        let pe = WhisperModel.whisperSinusoids(length: length, channels: channels)
+        #expect(pe.shape == [length, channels])
+        let values = pe.asArray(Float.self)
+        let half = channels / 2
+        let logIncrement = log(10000.0) / Double(half - 1)
+        for pos in 0..<length {
+            for i in 0..<half {
+                let scaled = Double(pos) * exp(-logIncrement * Double(i))
+                #expect(abs(values[pos * channels + i] - Float(sin(scaled))) < 1e-6)
+                #expect(abs(values[pos * channels + half + i] - Float(cos(scaled))) < 1e-6)
+            }
+        }
     }
 }
 
