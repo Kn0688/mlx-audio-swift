@@ -68,7 +68,7 @@ public final class WhisperModel: Module, STTGenerationModel {
                 allSegments.append([
                     "text": trimmed,
                     "start": Double(chunk.offsetSeconds),
-                    "end": endSeconds,
+                    "end": endSeconds
                 ])
             }
         }
@@ -131,7 +131,7 @@ public final class WhisperModel: Module, STTGenerationModel {
                     allSegments.append([
                         "text": trimmed,
                         "start": Double(chunk.offsetSeconds),
-                        "end": endSeconds,
+                        "end": endSeconds
                     ])
                 }
             }
@@ -470,7 +470,7 @@ public final class WhisperModel: Module, STTGenerationModel {
 
     private static func remapBlockSuffix(_ suffix: String, isDecoder: Bool) -> String? {
         let attnNameMap: [String: String] = [
-            "query": "q_proj", "key": "k_proj", "value": "v_proj", "out": "out_proj",
+            "query": "q_proj", "key": "k_proj", "value": "v_proj", "out": "out_proj"
         ]
 
         if let rest = stripPrefix(suffix, "attn_ln.") {
@@ -650,7 +650,7 @@ public final class WhisperModel: Module, STTGenerationModel {
             "vocab.json",
             "merges.txt",
             "normalizer.json",
-            "generation_config.json",
+            "generation_config.json"
         ]
         if needed.allSatisfy({ FileManager.default.fileExists(atPath: targetDir.appendingPathComponent($0).path) }) {
             return targetDir

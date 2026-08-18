@@ -306,14 +306,14 @@ public final class SenseVoiceModel: Module, STTGenerationModel {
             "yue": 7,
             "ja": 11,
             "ko": 12,
-            "nospeech": 13,
+            "nospeech": 13
         ]
     }
 
     private var textnormDict: [String: Int] {
         [
             "withitn": 14,
-            "woitn": 15,
+            "woitn": 15
         ]
     }
 
@@ -415,7 +415,7 @@ public final class SenseVoiceModel: Module, STTGenerationModel {
             24888: "yue",
             24892: "ja",
             24896: "ko",
-            24992: "nospeech",
+            24992: "nospeech"
         ]
         let emoMap: [Int: String] = [
             25001: "happy",
@@ -426,19 +426,19 @@ public final class SenseVoiceModel: Module, STTGenerationModel {
             25006: "disgusted",
             25007: "surprised",
             25008: "other",
-            25009: "unk",
+            25009: "unk"
         ]
         let eventMap: [Int: String] = [
             24993: "Speech",
             24995: "BGM",
             24997: "Laughter",
-            24999: "Applause",
+            24999: "Applause"
         ]
 
         return [
             "language": lidMap[lidPred] ?? "unknown",
             "emotion": emoMap[emoPred] ?? "token_\(emoPred)",
-            "event": eventMap[eventPred] ?? "token_\(eventPred)",
+            "event": eventMap[eventPred] ?? "token_\(eventPred)"
         ]
     }
 
@@ -478,7 +478,7 @@ public final class SenseVoiceModel: Module, STTGenerationModel {
                 "text": decoded.text,
                 "language": richInfo["language"] as Any,
                 "emotion": richInfo["emotion"] as Any,
-                "event": richInfo["event"] as Any,
+                "event": richInfo["event"] as Any
             ]],
             language: richInfo["language"]
         )

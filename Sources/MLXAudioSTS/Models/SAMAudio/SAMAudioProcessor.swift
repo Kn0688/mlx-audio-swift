@@ -27,7 +27,7 @@ public final class SAMAudioProcessor {
         "<null>": 0,
         "+": 1,
         "-": 2,
-        "<pad>": 3,
+        "<pad>": 3
     ]
 
     public let audioHopLength: Int

@@ -414,7 +414,7 @@ public struct CSMLlamaConfiguration: Codable, Sendable {
                 if case .string = ropeType {
                     let options = [
                         StringOrNumber.string("linear"), StringOrNumber.string("dynamic"),
-                        StringOrNumber.string("llama3"),
+                        StringOrNumber.string("llama3")
                     ]
                     if !options.contains(ropeType) {
                         throw DecodingError.dataCorruptedError(

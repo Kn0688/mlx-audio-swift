@@ -177,7 +177,7 @@ private final class FSMNMemoryBlock: Module {
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let padded = MLX.concatenated([
             MLXArray.zeros([x.dim(0), padLeft, x.dim(2)], dtype: x.dtype),
-            x,
+            x
         ], axis: 1)
         return x + convLeft(padded)
     }
@@ -849,7 +849,7 @@ public final class FSMNVAD: Module {
         if nFft > winLen {
             frameTensor = concatenated([
                 frameTensor,
-                MLXArray.zeros([numFrames, nFft - winLen], type: Float.self),
+                MLXArray.zeros([numFrames, nFft - winLen], type: Float.self)
             ], axis: 1)
         }
         let spectrum = abs(MLXFFT.rfft(frameTensor, n: nFft, axis: 1)).square()

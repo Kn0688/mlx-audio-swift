@@ -207,7 +207,7 @@ public final class MossTTSNanoModel: Module, SpeechGenerationModel, @unchecked S
                     promptAudioCodes: promptAudioCodes,
                     slotTokenID: config.audioUserSlotTokenID
                 ),
-                buildTextRows(suffixTokenIDs),
+                buildTextRows(suffixTokenIDs)
             ]
         } else {
             if (promptText == nil) != (promptAudioCodes == nil) {
@@ -223,7 +223,7 @@ public final class MossTTSNanoModel: Module, SpeechGenerationModel, @unchecked S
             )
             var continuationSections = [
                 buildTextRows(promptTokenIDs),
-                buildTextRows([config.audioStartTokenID]),
+                buildTextRows([config.audioStartTokenID])
             ]
             if let promptAudioCodes {
                 continuationSections.append(

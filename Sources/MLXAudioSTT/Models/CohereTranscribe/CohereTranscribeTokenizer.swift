@@ -49,7 +49,7 @@ public final class CohereTranscribeTokenizer {
             usePunctuation ? "<|pnc|>" : "<|nopnc|>",
             "<|noitn|>",
             useTimestamps ? "<|timestamp|>" : "<|notimestamp|>",
-            "<|nodiarize|>",
+            "<|nodiarize|>"
         ]
 
         return promptTokens.compactMap { specialTokenToID[$0] }

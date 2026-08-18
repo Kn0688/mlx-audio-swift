@@ -124,7 +124,7 @@ class S3GenCausalBlock1D: Module {
         self.dimOut = dimOut
         self._block.wrappedValue = [
             S3GenCausalConv1d(inChannels: dim, outChannels: dimOut, kernelSize: 3),
-            LayerNorm(dimensions: dimOut),
+            LayerNorm(dimensions: dimOut)
         ]
     }
 

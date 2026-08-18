@@ -593,7 +593,7 @@ final class DecoderBlock: Module {
             DecoderBlockUpsample(inDim: inDim, outDim: outDim, upsampleRate: upsampleRate),
             DecoderResidualUnit(dim: outDim, dilation: 1),
             DecoderResidualUnit(dim: outDim, dilation: 3),
-            DecoderResidualUnit(dim: outDim, dilation: 9),
+            DecoderResidualUnit(dim: outDim, dilation: 9)
         ]
     }
 
@@ -756,7 +756,7 @@ final class UpsampleLayer: Module {
         _layers.wrappedValue = [
             CausalTransposeConv1d(inChannels: latentDim, outChannels: latentDim,
                                   kernelSize: factor, stride: factor),
-            ConvNeXtBlock(dim: latentDim),
+            ConvNeXtBlock(dim: latentDim)
         ]
     }
 
@@ -916,10 +916,10 @@ final class Qwen3TTSSpeechTokenizerDecoder: Module {
 
         let outputDim = config.decoderDim / (1 << config.upsampleRates.count)
         _decoder.wrappedValue = [
-            DecoderInitialConv(latentDim: config.latentDim, decoderDim: config.decoderDim, kernelSize: 7),
+            DecoderInitialConv(latentDim: config.latentDim, decoderDim: config.decoderDim, kernelSize: 7)
         ] + (0 ..< config.upsampleRates.count).map { DecoderBlock(config: config, layerIdx: $0) as Module } + [
             DecoderOutputSnake(channels: outputDim),
-            DecoderOutputConv(channels: outputDim, kernelSize: 7),
+            DecoderOutputConv(channels: outputDim, kernelSize: 7)
         ]
     }
 
@@ -1102,7 +1102,7 @@ final class Qwen3TTSSpeechTokenizer: Module {
             6: "encoder_model.encoder.layers.1.downsample",
             9: "encoder_model.encoder.layers.2.downsample",
             12: "encoder_model.encoder.layers.3.downsample",
-            14: "encoder_model.encoder.final_conv1d",
+            14: "encoder_model.encoder.final_conv1d"
         ]
         let encoderResidualLayerMap: [Int: Int] = [1: 0, 4: 1, 7: 2, 10: 3]
         let encoderResidualBlockMap: [Int: Int] = [1: 0, 3: 1]

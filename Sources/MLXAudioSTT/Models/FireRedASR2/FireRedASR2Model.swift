@@ -942,7 +942,7 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             text: text,
             segments: text.isEmpty ? nil : [[
                 "text": text,
-                "confidence": Double(roundedConfidence),
+                "confidence": Double(roundedConfidence)
             ]],
             language: language,
             generationTokens: trimmedSequence.count,

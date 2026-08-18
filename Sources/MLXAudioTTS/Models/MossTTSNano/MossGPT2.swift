@@ -34,7 +34,7 @@ final class MossRotaryEmbedding: @unchecked Sendable {
         let xOdd = reshaped[0..., 0..., 0..., 0..., 1]
         let rotated = MLX.stacked([
             xEven * cosValues - xOdd * sinValues,
-            xOdd * cosValues + xEven * sinValues,
+            xOdd * cosValues + xEven * sinValues
         ], axis: -1)
         return rotated.reshaped(x.shape)
     }

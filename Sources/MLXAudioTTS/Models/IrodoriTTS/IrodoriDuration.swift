@@ -11,7 +11,7 @@ let irodoriAllowedAnnotationEmojis: [String] = [
     "👌", "👏", "💋", "💥", "💦", "💪", "📄", "📞", "📢", "📣", "😆", "😊", "😌",
     "😎", "😏", "😒", "😖", "😟", "😠", "😪", "😭", "😮", "😮\u{200D}💨", "😰",
     "😱", "😲", "😴", "🙄", "🙏", "🤐", "🤔", "🤢", "🤧", "🤭", "🥤", "🥱", "🥴",
-    "🥵", "🥹", "🥺", "🫣", "🫶", "📖",
+    "🥵", "🥹", "🥺", "🫣", "🫶", "📖"
 ]
 
 /// Longest-first matching, mirroring the Python regex alternation order.
@@ -109,7 +109,7 @@ func irodoriBuildDurationFeatures(
             Float(kana) / Float(charCount),
             Float(kanji) / Float(charCount),
             Float(alnum) / Float(charCount),
-            speakerAvailable ? 1.0 : 0.0,
+            speakerAvailable ? 1.0 : 0.0
         ])
     }
 

@@ -221,7 +221,7 @@ public final class DeepFilterNetModel: STSModel, @unchecked Sendable {
             groups: max(1, config.gruGroups),
             prefixes: [
                 "enc.emb_gru.grus",
-                "clc_dec.clc_gru.grus",
+                "clc_dec.clc_gru.grus"
             ]
         )
     }
@@ -330,7 +330,7 @@ public final class DeepFilterNetModel: STSModel, @unchecked Sendable {
         let padded = MLX.concatenated([
             MLXArray.zeros([config.hopSize], type: Float.self),
             x,
-            MLXArray.zeros([config.fftSize], type: Float.self),
+            MLXArray.zeros([config.fftSize], type: Float.self)
         ], axis: 0)
 
         let specComplex = MossFormer2DSP.stft(

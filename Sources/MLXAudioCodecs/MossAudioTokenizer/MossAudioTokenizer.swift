@@ -410,7 +410,7 @@ private final class MossAudioTransformerLayer: Module {
         _ffn.wrappedValue = [
             Linear(dModel, dimFeedforward, bias: false),
             MossAudioIdentity(),
-            Linear(dimFeedforward, dModel, bias: false),
+            Linear(dimFeedforward, dModel, bias: false)
         ]
         if let layerScale {
             _layerScale1.wrappedValue = MossLayerScale(channels: dModel, initialValue: layerScale)

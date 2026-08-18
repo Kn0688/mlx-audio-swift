@@ -13,7 +13,7 @@ class KittenTextEncoder: Module {
         _cnn = ModuleInfo(wrappedValue: (0..<depth).map { _ -> [Module] in
             [
                 WeightNormedConv(inChannels: channels, outChannels: channels, kernelSize: kernelSize, padding: padding),
-                LayerNorm(dimensions: channels),
+                LayerNorm(dimensions: channels)
             ]
         })
         _lstm = ModuleInfo(wrappedValue: BiLSTM(inputSize: channels, hiddenSize: channels / 2))
@@ -116,12 +116,12 @@ class KittenProsodyPredictor: Module {
         _f0Blocks = ModuleInfo(wrappedValue: [
             AdainResBlock1d(dimIn: dHid, dimOut: dHid, styleDim: styleDim, dropoutP: dropout),
             AdainResBlock1d(dimIn: dHid, dimOut: dHid / 2, styleDim: styleDim, upsample: true, dropoutP: dropout),
-            AdainResBlock1d(dimIn: dHid / 2, dimOut: dHid / 2, styleDim: styleDim, dropoutP: dropout),
+            AdainResBlock1d(dimIn: dHid / 2, dimOut: dHid / 2, styleDim: styleDim, dropoutP: dropout)
         ], key: "F0")
         _nBlocks = ModuleInfo(wrappedValue: [
             AdainResBlock1d(dimIn: dHid, dimOut: dHid, styleDim: styleDim, dropoutP: dropout),
             AdainResBlock1d(dimIn: dHid, dimOut: dHid / 2, styleDim: styleDim, upsample: true, dropoutP: dropout),
-            AdainResBlock1d(dimIn: dHid / 2, dimOut: dHid / 2, styleDim: styleDim, dropoutP: dropout),
+            AdainResBlock1d(dimIn: dHid / 2, dimOut: dHid / 2, styleDim: styleDim, dropoutP: dropout)
         ], key: "N")
         _f0Proj = ModuleInfo(wrappedValue: Conv1d(inputChannels: dHid / 2, outputChannels: 1, kernelSize: 1, padding: 0), key: "F0_proj")
         _nProj = ModuleInfo(wrappedValue: Conv1d(inputChannels: dHid / 2, outputChannels: 1, kernelSize: 1, padding: 0), key: "N_proj")

@@ -520,7 +520,7 @@ public extension MarvisTTSModel {
             frameCount: frameCount,
             audioDuration: audioSeconds,
             realTimeFactor: (rtf * 100).rounded() / 100,
-            processingTime: elapsed,
+            processingTime: elapsed
         )
     }
 }

@@ -213,7 +213,7 @@ class BasicResBlock: Module {
             self._shortcut.wrappedValue = [
                 Conv2d(inputChannels: inPlanes, outputChannels: planes,
                        kernelSize: .init((1, 1)), stride: .init((stride, 1)), bias: false),
-                BatchNorm(featureCount: planes),
+                BatchNorm(featureCount: planes)
             ]
         } else {
             self._shortcut.wrappedValue = []
@@ -282,13 +282,13 @@ class FCM: Module {
         // layer1: 2 blocks, first with stride=2 in freq dim
         self._layer1.wrappedValue = [
             BasicResBlock(inPlanes: mChannels, planes: mChannels, stride: 2),
-            BasicResBlock(inPlanes: mChannels, planes: mChannels, stride: 1),
+            BasicResBlock(inPlanes: mChannels, planes: mChannels, stride: 1)
         ]
 
         // layer2: 2 blocks, first with stride=2 in freq dim
         self._layer2.wrappedValue = [
             BasicResBlock(inPlanes: mChannels, planes: mChannels, stride: 2),
-            BasicResBlock(inPlanes: mChannels, planes: mChannels, stride: 1),
+            BasicResBlock(inPlanes: mChannels, planes: mChannels, stride: 1)
         ]
 
         // Final conv with stride=2 in freq dim

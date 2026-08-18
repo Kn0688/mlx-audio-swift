@@ -201,7 +201,7 @@ public struct CSMModelArgs: Codable, Sendable {
         tieWordEmbeddings: Bool,
         useCache: Bool,
         vocabSize: Int,
-        quantization: [String: MarvisJSONValue]?,
+        quantization: [String: MarvisJSONValue]?
     ) {
         self.modelType = modelType
         self.backboneFlavor = backboneFlavor
@@ -363,7 +363,7 @@ public func createLlamaConfiguration(flavor: String) throws -> CSMLlamaConfigura
                 "low_freq_factor": .float(1.0),
                 "high_freq_factor": .float(4.0),
                 "original_max_position_embeddings": .float(8192.0),
-                "rope_type": .string("llama3"),
+                "rope_type": .string("llama3")
             ],
             tieWordEmbeddings: true,
             attentionBias: false,
@@ -388,7 +388,7 @@ public func createLlamaConfiguration(flavor: String) throws -> CSMLlamaConfigura
                 "low_freq_factor": .float(1.0),
                 "high_freq_factor": .float(4.0),
                 "original_max_position_embeddings": .float(8192.0),
-                "rope_type": .string("llama3"),
+                "rope_type": .string("llama3")
             ],
             tieWordEmbeddings: true,
             attentionBias: false,

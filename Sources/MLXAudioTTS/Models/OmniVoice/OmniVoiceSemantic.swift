@@ -350,7 +350,7 @@ final class OmniVoiceSemanticConvBlock: Module {
     init(dim: Int, stride: Int, dilation: Int, kernelSize: Int, unitKernelSize: Int) {
         self._resUnits.wrappedValue = [
             OmniVoiceSemanticResidualUnit(dim: dim, dilation: dilation, kernelSize: unitKernelSize),
-            OmniVoiceSemanticResidualUnit(dim: dim, dilation: dilation, kernelSize: unitKernelSize),
+            OmniVoiceSemanticResidualUnit(dim: dim, dilation: dilation, kernelSize: unitKernelSize)
         ]
         self._conv.wrappedValue = OmniVoiceSemanticConv1d(
             inChannels: dim, outChannels: dim, kernelSize: kernelSize,

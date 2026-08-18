@@ -515,7 +515,7 @@ public final class DeepFilterNetStreamer {
             let split = analysisMemCount - hopSize
             let rotated = MLX.concatenated([
                 analysisMem[hopSize..<analysisMemCount],
-                analysisMem[0..<hopSize],
+                analysisMem[0..<hopSize]
             ], axis: 0)
             analysisMem = MLX.concatenated([rotated[0..<split], hop], axis: 0)
         } else {
@@ -530,7 +530,7 @@ public final class DeepFilterNetStreamer {
             let split = synthMemCount - hopSize
             let rotated = MLX.concatenated([
                 synthMem[hopSize..<synthMemCount],
-                synthMem[0..<hopSize],
+                synthMem[0..<hopSize]
             ], axis: 0)
             let sFirst = rotated[0..<split] + xSecond[0..<split]
             let sSecond = xSecond[split..<(split + hopSize)]

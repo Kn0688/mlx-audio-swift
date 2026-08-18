@@ -505,7 +505,7 @@ enum App {
                         "text": $0.text,
                         "start": $0.start,
                         "end": $0.end,
-                        "duration": $0.end - $0.start,
+                        "duration": $0.end - $0.start
                     ]
                 },
                 "language": output.language as Any,
@@ -515,7 +515,7 @@ enum App {
                 "prompt_tps": output.promptTps,
                 "generation_tps": output.generationTps,
                 "total_time": output.totalTime,
-                "peak_memory_usage": output.peakMemoryUsage,
+                "peak_memory_usage": output.peakMemoryUsage
             ]
             let data = try JSONSerialization.data(withJSONObject: jsonObject, options: [.prettyPrinted])
             try data.write(to: url)

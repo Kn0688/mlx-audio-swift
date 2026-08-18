@@ -396,7 +396,7 @@ public class S3TokenizerV2: Module {
     private static func resolveWeightsURL(in modelDir: URL, name: String) throws -> URL {
         let preferred = [
             modelDir.appendingPathComponent("model.safetensors"),
-            modelDir.appendingPathComponent("\(name).safetensors"),
+            modelDir.appendingPathComponent("\(name).safetensors")
         ]
 
         for url in preferred where FileManager.default.fileExists(atPath: url.path) {

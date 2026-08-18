@@ -168,7 +168,7 @@ extension DeepFilterNetModel {
                 .init(0),
                 .init((timePadLeft, timePadRight)),
                 .init((freqPad, freqPad)),
-                .init(0),
+                .init(0)
             ],
             mode: .constant
         )

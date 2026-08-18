@@ -84,7 +84,7 @@ public enum IndexTTSTextNormalizer {
         ("~", "-"),
         ("\u{300C}", "'"),
         ("\u{300D}", "'"),
-        (":", ","),
+        (":", ",")
     ]
 
     private static let zhCharMap: [(String, String)] = [("$", ".")] + charMap
@@ -216,7 +216,7 @@ public enum IndexTTSTextNormalizer {
         let ones = ["", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
         let teens = [
             "ten", "eleven", "twelve", "thirteen", "fourteen",
-            "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+            "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"
         ]
         let tens = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
         let thousands = ["", "thousand", "million", "billion", "trillion"]
@@ -564,7 +564,7 @@ public final class IndexTTSModel: SpeechGenerationModel, @unchecked Sendable {
             "conv_post.",
             "conds.",
             "cond_layer.",
-            "activation_post.",
+            "activation_post."
         ]
         var sanitized: [String: MLXArray] = [:]
         sanitized.reserveCapacity(weights.count)
@@ -869,7 +869,7 @@ public final class IndexTTSModel: SpeechGenerationModel, @unchecked Sendable {
             let pieces = value.split(parts: 2, axis: 0)
             return [
                 key.replacingOccurrences(of: ".0.to_kv.weight", with: ".attention.linear_k.weight"): pieces[0],
-                key.replacingOccurrences(of: ".0.to_kv.weight", with: ".attention.linear_v.weight"): pieces[1],
+                key.replacingOccurrences(of: ".0.to_kv.weight", with: ".attention.linear_v.weight"): pieces[1]
             ]
         }
         if key.contains(".0.to_out.weight") {

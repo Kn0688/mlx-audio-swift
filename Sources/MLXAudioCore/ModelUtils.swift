@@ -115,7 +115,7 @@ public enum ModelUtils {
             "*.safetensors",
             "*.json",
             "*.txt",
-            "*.wav",
+            "*.wav"
         ]
         allowedExtensions.formUnion(additionalMatchingPatterns)
 

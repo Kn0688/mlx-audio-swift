@@ -93,7 +93,7 @@ public final class MossTranscribeDiarizeVQAdaptor: Module {
             Linear(inputDim, hiddenSize, bias: true),
             SiLU(),
             Linear(hiddenSize, hiddenSize, bias: true),
-            LayerNorm(dimensions: hiddenSize, eps: normEps),
+            LayerNorm(dimensions: hiddenSize, eps: normEps)
         ])
     }
 
@@ -934,7 +934,7 @@ extension MossTranscribeDiarizeModel {
                 "start": start + offsetSeconds,
                 "end": end + offsetSeconds,
                 "text": "[\(speaker)] \(segmentText)",
-                "speaker_id": speaker,
+                "speaker_id": speaker
             ])
         }
 

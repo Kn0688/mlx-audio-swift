@@ -281,7 +281,7 @@ enum App {
             "mlx-swift_Cmlx.bundle/default.metallib",
             "mlx-swift_Cmlx.bundle/mlx.metallib",
             "mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib",
-            "mlx-swift_Cmlx.bundle/Contents/Resources/mlx.metallib",
+            "mlx-swift_Cmlx.bundle/Contents/Resources/mlx.metallib"
         ]
 
         return searchRoots.flatMap { root in

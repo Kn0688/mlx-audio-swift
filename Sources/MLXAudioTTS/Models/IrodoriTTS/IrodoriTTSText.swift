@@ -17,7 +17,7 @@ private let irodoriRegexReplacements: [(pattern: String, replacement: String)] =
     ("？", "?"),
     ("！", "!"),
     ("[●◯〇]", "○"),
-    ("♥", "♡"),
+    ("♥", "♡")
 ]
 
 private func irodoriWidthFold(_ scalar: UnicodeScalar) -> UnicodeScalar {

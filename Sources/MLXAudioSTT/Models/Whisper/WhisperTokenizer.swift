@@ -187,6 +187,6 @@ public final class WhisperTokenizer {
         "hungarian": "hu", "danish": "da", "finnish": "fi", "norwegian": "no",
         "hebrew": "he", "greek": "el", "tagalog": "tl", "filipino": "tl",
         "malay": "ms", "tamil": "ta", "telugu": "te", "bengali": "bn",
-        "urdu": "ur",
+        "urdu": "ur"
     ]
 }

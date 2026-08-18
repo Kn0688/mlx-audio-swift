@@ -223,7 +223,7 @@ public struct DetokenizerConfig: Codable, Sendable {
         numKeyValueHeads = try c.decodeIfPresent(Int.self, forKey: .numKeyValueHeads) ?? 8
         layerTypes = try c.decodeIfPresent([String].self, forKey: .layerTypes) ?? [
             "conv", "conv", "sliding_attention", "conv",
-            "sliding_attention", "conv", "sliding_attention", "conv",
+            "sliding_attention", "conv", "sliding_attention", "conv"
         ]
         slidingWindow = try c.decodeIfPresent(Int.self, forKey: .slidingWindow) ?? 30
         intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 2304

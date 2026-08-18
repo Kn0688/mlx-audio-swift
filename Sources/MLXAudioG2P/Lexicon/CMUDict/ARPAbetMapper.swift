@@ -61,6 +61,6 @@ public enum ARPAbetMapper {
         "W": "w",
         "Y": "j",
         "Z": "z",
-        "ZH": "ʒ",
+        "ZH": "ʒ"
     ]
 }

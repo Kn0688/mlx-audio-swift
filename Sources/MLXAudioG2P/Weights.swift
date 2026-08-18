@@ -19,18 +19,18 @@ public enum WeightLoader {
         (
             "layers.0.layer.0.SelfAttention.relative_attention_bias.",
             "relative_attention_bias.embeddings."
-        ),
+        )
     ]
 
     private static let encoderReplacements: [(String, String)] = [
         (".layer.0.SelfAttention.", ".attention."),
-        (".layer.1.DenseReluDense.", ".dense."),
+        (".layer.1.DenseReluDense.", ".dense.")
     ]
 
     private static let decoderReplacements: [(String, String)] = [
         (".layer.0.SelfAttention.", ".self_attention."),
         (".layer.1.EncDecAttention.", ".cross_attention."),
-        (".layer.2.DenseReluDense.", ".dense."),
+        (".layer.2.DenseReluDense.", ".dense.")
     ]
 
     private static let ignoredPatterns: [String] = [

@@ -641,7 +641,7 @@ public extension VoxtralRealtimeModel {
             "norm",
             "ada_rms_norm",
             "conv_layers",
-            "audio_language_projection",
+            "audio_language_projection"
         ]
         return !skipPatterns.contains(where: { path.contains($0) })
     }

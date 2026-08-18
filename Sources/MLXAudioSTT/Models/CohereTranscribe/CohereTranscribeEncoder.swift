@@ -269,7 +269,7 @@ final class RelPositionMultiHeadAttention: Module {
                 IntOrPair(0),
                 IntOrPair(0),
                 IntOrPair(0),
-                IntOrPair((1, 0)),
+                IntOrPair((1, 0))
             ]
         )
         shifted = shifted.reshaped(b, h, posLen + 1, t)

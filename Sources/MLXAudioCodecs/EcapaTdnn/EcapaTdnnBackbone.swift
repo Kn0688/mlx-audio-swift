@@ -263,7 +263,7 @@ class AttentiveStatisticsPooling: Module {
             attentionInput = concatenated([
                 x,
                 broadcast(meanTensor, to: x.shape),
-                broadcast(stdTensor, to: x.shape),
+                broadcast(stdTensor, to: x.shape)
             ], axis: -1)
         } else {
             attentionInput = x

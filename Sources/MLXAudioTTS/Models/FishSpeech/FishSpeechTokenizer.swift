@@ -13,7 +13,7 @@ let fishSpeechInterleaveModalityToken = "<|interleave|>"
 let fishSpeechModalityTokens: [FishSpeechModality: String] = [
     .text: fishSpeechTextModalityToken,
     .voice: fishSpeechVoiceModalityToken,
-    .interleave: fishSpeechInterleaveModalityToken,
+    .interleave: fishSpeechInterleaveModalityToken
 ]
 
 func fishSpeechSemanticToken(_ index: Int) -> String {
@@ -105,7 +105,7 @@ private extension FishSpeechTokenizer {
         let minimalConfig: [String: Any] = [
             "tokenizer_class": "Qwen3Tokenizer",
             "eos_token": fishSpeechEOSToken,
-            "pad_token": fishSpeechPadToken,
+            "pad_token": fishSpeechPadToken
         ]
         let data = try JSONSerialization.data(withJSONObject: minimalConfig, options: [.sortedKeys])
         try data.write(to: tokenizerConfigPath)
@@ -175,7 +175,7 @@ private extension FishSpeechTokenizer {
                         "lstrip": tokenDict["lstrip"] ?? false,
                         "rstrip": tokenDict["rstrip"] ?? false,
                         "normalized": tokenDict["normalized"] ?? false,
-                        "special": tokenDict["special"] ?? false,
+                        "special": tokenDict["special"] ?? false
                     ]))
                 }
                 tokens.sort { $0.0 < $1.0 }

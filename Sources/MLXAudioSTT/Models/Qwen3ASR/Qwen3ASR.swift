@@ -94,7 +94,7 @@ private let qwen3ASRLanguageAliases: [String: String] = [
     "ko": "Korean",
     "korean": "Korean",
     "ja": "Japanese",
-    "japanese": "Japanese",
+    "japanese": "Japanese"
 ]
 
 func getFeatExtractOutputLengths(_ inputLengths: MLXArray) -> MLXArray {
@@ -1405,7 +1405,7 @@ public class Qwen3ASRModel: Module {
             var segment: [String: Any] = [
                 "text": result.text,
                 "start": Double(offsetSec),
-                "end": Double(offsetSec + actualChunkDuration),
+                "end": Double(offsetSec + actualChunkDuration)
             ]
             if let language = result.language {
                 segment["language"] = language
@@ -1705,7 +1705,7 @@ public class Qwen3ASRModel: Module {
                             "lstrip": tokenDict["lstrip"] ?? false,
                             "rstrip": tokenDict["rstrip"] ?? false,
                             "normalized": tokenDict["normalized"] ?? false,
-                            "special": tokenDict["special"] ?? false,
+                            "special": tokenDict["special"] ?? false
                         ]
                         tokens.append((id, entry))
                     }

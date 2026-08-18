@@ -84,7 +84,7 @@ final class VoxtralRealtimeCausalConv1d: Module {
                 widths: [
                     IntOrPair(0),
                     IntOrPair((padding, 0)),
-                    IntOrPair(0),
+                    IntOrPair(0)
                 ]
             )
         }

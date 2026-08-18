@@ -19,7 +19,7 @@ private let languageCodes: [String: String] = [
     "de": "German",
     "es": "Spanish",
     "pt": "Portuguese",
-    "ja": "Japanese",
+    "ja": "Japanese"
 ]
 
 // MARK: - BatchNorm1d (Inference-only)
@@ -760,7 +760,7 @@ public class GraniteSpeechModel: Module {
         let padLeft = (nFft - winLength) / 2
         let padRight = nFft - winLength - padLeft
         let winPadded = MLX.concatenated([
-            MLXArray.zeros([padLeft]), win, MLXArray.zeros([padRight]),
+            MLXArray.zeros([padLeft]), win, MLXArray.zeros([padRight])
         ])
 
         let spec = stft(audio: audio1d, window: winPadded, nFft: nFft, hopLength: hopLength, padMode: .reflect)

@@ -54,7 +54,7 @@ public struct NemoAlignedResult: Sendable {
             [
                 "text": $0.text,
                 "start": $0.start,
-                "end": $0.end,
+                "end": $0.end
             ]
         }
     }

@@ -1,4 +1,4 @@
-// swift-tools-version:6.2
+// swift-tools-version:6.1
 import PackageDescription
 
 let package = Package(
@@ -39,24 +39,24 @@ let package = Package(
         ),
         .executable(
             name: "mlx-audio-swift-tts",
-            targets: ["mlx-audio-swift-tts"],
+            targets: ["mlx-audio-swift-tts"]
         ),
         .executable(
             name: "mlx-audio-swift-codec",
-            targets: ["mlx-audio-swift-codec"],
+            targets: ["mlx-audio-swift-codec"]
         ),
         .executable(
             name: "mlx-audio-swift-sts",
-            targets: ["mlx-audio-swift-sts"],
+            targets: ["mlx-audio-swift-sts"]
         ),
         .executable(
             name: "mlx-audio-swift-stt",
-            targets: ["mlx-audio-swift-stt"],
+            targets: ["mlx-audio-swift-stt"]
         ),
         .executable(
             name: "mlx-audio-swift-lid",
-            targets: ["mlx-audio-swift-lid"],
-        ),
+            targets: ["mlx-audio-swift-lid"]
+        )
 
     ],
     dependencies: [
@@ -72,9 +72,14 @@ let package = Package(
             dependencies: [
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
-                .product(name: "HuggingFace", package: "swift-huggingface"),
+                .product(name: "HuggingFace", package: "swift-huggingface")
             ],
             path: "Sources/MLXAudioCore",
+            // AudioPlayer.swift 用了 Swift 6.2 专属语法(@MainActor deinit / conformance isolation),
+            // 在 Swift 6.1 编不过;它是音频播放工具、STT 识别链路不引用,故排除以兼容 Xcode 16.4。
+            exclude: [
+                "AudioPlayer.swift"
+            ],
             swiftSettings: [
                 .unsafeFlags(["-Xfrontend", "-warn-concurrency"], .when(configuration: .debug))
             ]
@@ -90,7 +95,7 @@ let package = Package(
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
-                .product(name: "Transformers", package: "swift-transformers"),
+                .product(name: "Transformers", package: "swift-transformers")
             ],
             path: "Sources/MLXAudioCodecs"
         ),
@@ -108,7 +113,7 @@ let package = Package(
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
                 .product(name: "MLXLLM", package: "mlx-swift-lm"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
-                .product(name: "Transformers", package: "swift-transformers"),
+                .product(name: "Transformers", package: "swift-transformers")
             ],
             path: "Sources/MLXAudioTTS",
             exclude: [
@@ -122,7 +127,7 @@ let package = Package(
                 "Models/Qwen3TTS/README.md",
                 "Models/Soprano/README.md",
                 "Models/StyleTTS2/KittenTTS/README.md",
-                "Models/StyleTTS2/Kokoro/README.md",
+                "Models/StyleTTS2/Kokoro/README.md"
             ]
         ),
 
@@ -139,7 +144,7 @@ let package = Package(
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
                 .product(name: "MLXLLM", package: "mlx-swift-lm"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
-                .product(name: "Transformers", package: "swift-transformers"),
+                .product(name: "Transformers", package: "swift-transformers")
             ],
             path: "Sources/MLXAudioSTT",
             exclude: [
@@ -153,7 +158,7 @@ let package = Package(
                 "Models/Qwen3ASR/README.md",
                 "Models/SenseVoice/README.md",
                 "Models/VoxtralRealtime/README.md",
-                "Models/Whisper/README.md",
+                "Models/Whisper/README.md"
             ]
         ),
 
@@ -165,12 +170,12 @@ let package = Package(
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-                .product(name: "HuggingFace", package: "swift-huggingface"),
+                .product(name: "HuggingFace", package: "swift-huggingface")
             ],
             path: "Sources/MLXAudioVAD",
             exclude: [
                 "Models/SmartTurn/README.md",
-                "Models/Sortformer/README.md",
+                "Models/Sortformer/README.md"
             ]
         ),
 
@@ -182,11 +187,11 @@ let package = Package(
                 "MLXAudioCodecs",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
-                .product(name: "HuggingFace", package: "swift-huggingface"),
+                .product(name: "HuggingFace", package: "swift-huggingface")
             ],
             path: "Sources/MLXAudioLID",
             exclude: [
-                "README.md",
+                "README.md"
             ]
         ),
 
@@ -204,12 +209,12 @@ let package = Package(
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
                 .product(name: "MLXLLM", package: "mlx-swift-lm"),
                 .product(name: "HuggingFace", package: "swift-huggingface"),
-                .product(name: "Transformers", package: "swift-transformers"),
+                .product(name: "Transformers", package: "swift-transformers")
             ],
             path: "Sources/MLXAudioSTS",
             exclude: [
                 "Models/LFMAudio/README.md",
-                "Models/SAMAudio/README.md",
+                "Models/SAMAudio/README.md"
             ]
         ),
 
@@ -218,7 +223,7 @@ let package = Package(
             name: "MLXAudioG2P",
             dependencies: [
                 .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift")
             ],
             path: "Sources/MLXAudioG2P"
         ),
@@ -229,7 +234,7 @@ let package = Package(
             dependencies: [
                 "MLXAudioCore",
                 "MLXAudioTTS",
-                "MLXAudioSTS",
+                "MLXAudioSTS"
             ],
             path: "Sources/MLXAudioUI"
         ),
@@ -239,7 +244,7 @@ let package = Package(
             dependencies: ["MLXAudioCore", "MLXAudioTTS", "MLXAudioSTT"],
             path: "Sources/Tools/mlx-audio-swift-tts",
             exclude: [
-                "README.md",
+                "README.md"
             ]
         ),
         .executableTarget(
@@ -247,7 +252,7 @@ let package = Package(
             dependencies: ["MLXAudioCore", "MLXAudioCodecs"],
             path: "Sources/Tools/mlx-audio-swift-codec",
             exclude: [
-                "README.md",
+                "README.md"
             ]
         ),
         .executableTarget(
@@ -255,7 +260,7 @@ let package = Package(
             dependencies: ["MLXAudioCore", "MLXAudioSTS"],
             path: "Sources/Tools/mlx-audio-swift-sts",
             exclude: [
-                "README.md",
+                "README.md"
             ]
         ),
         .executableTarget(
@@ -263,7 +268,7 @@ let package = Package(
             dependencies: ["MLXAudioCore", "MLXAudioSTT"],
             path: "Sources/Tools/mlx-audio-swift-stt",
             exclude: [
-                "README.md",
+                "README.md"
             ]
         ),
         .executableTarget(
@@ -271,7 +276,7 @@ let package = Package(
             dependencies: ["MLXAudioCore", "MLXAudioLID"],
             path: "Sources/Tools/mlx-audio-swift-lid",
             exclude: [
-                "README.md",
+                "README.md"
             ]
         ),
 
@@ -287,12 +292,12 @@ let package = Package(
                 "MLXAudioSTS",
                 "MLXAudioLID",
                 "mlx-audio-swift-lid",
-                "MLXAudioG2P",
+                "MLXAudioG2P"
             ],
             path: "Tests",
             resources: [
                 .copy("media")
             ]
-        ),
+        )
     ]
 )

@@ -157,7 +157,7 @@ class RelativeMultiHeadAttention: Module {
         let (B, H, T, posLen) = (x.dim(0), x.dim(1), x.dim(2), x.dim(3))
         var shifted = MLX.padded(x, widths: [
             IntOrPair((0, 0)), IntOrPair((0, 0)),
-            IntOrPair((0, 0)), IntOrPair((1, 0)),
+            IntOrPair((0, 0)), IntOrPair((1, 0))
         ])
         shifted = shifted.reshaped(B, H, posLen + 1, T)
         shifted = shifted[0..., 0..., 1..., 0...]
@@ -260,7 +260,7 @@ class ConvSubsampling: Module {
             Conv2d(inputChannels: convChannels, outputChannels: convChannels, kernelSize: 1, stride: 1, padding: 0),
             nil, // ReLU placeholder
             Conv2d(inputChannels: convChannels, outputChannels: convChannels, kernelSize: 3, stride: 2, padding: 1, groups: convChannels),
-            Conv2d(inputChannels: convChannels, outputChannels: convChannels, kernelSize: 1, stride: 1, padding: 0),
+            Conv2d(inputChannels: convChannels, outputChannels: convChannels, kernelSize: 1, stride: 1, padding: 0)
         ]
 
         self._out.wrappedValue = Linear(convChannels * (inChannels / subsamplingFactor), outChannels)

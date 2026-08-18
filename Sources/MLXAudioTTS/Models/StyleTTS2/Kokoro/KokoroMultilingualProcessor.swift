@@ -27,7 +27,7 @@ public final class KokoroMultilingualProcessor: TextProcessor, @unchecked Sendab
         "i": "it",
         "j": "ja",
         "p": "pt",
-        "z": "cmn",
+        "z": "cmn"
     ]
 
     /// Language codes that use MisakiTextProcessor (English G2P).
@@ -37,7 +37,7 @@ public final class KokoroMultilingualProcessor: TextProcessor, @unchecked Sendab
         "ja": "jpn",
         "hi": "hin",
         "cmn": "zho-s",
-        "zh": "zho-s",
+        "zh": "zho-s"
     ]
 
     private static let charSplitLangs: Set<String> = ["ja", "cmn", "zh"]
@@ -56,7 +56,7 @@ public final class KokoroMultilingualProcessor: TextProcessor, @unchecked Sendab
         "fa": "fa_lexicon.tsv",
         "nl": "nl_lexicon.tsv",
         "sv": "sv_lexicon.tsv",
-        "sw": "sw_lexicon.tsv",
+        "sw": "sw_lexicon.tsv"
     ]
 
     public init(

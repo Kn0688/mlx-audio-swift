@@ -108,7 +108,7 @@ enum App {
             .t2t: "You are a helpful assistant.",
             .tts: "Perform TTS. Use a UK male voice.",
             .stt: "You are a helpful assistant that transcribes audio.",
-            .sts: "Respond to the user with interleaved text and speech audio. Use a UK male voice.",
+            .sts: "Respond to the user with interleaved text and speech audio. Use a UK male voice."
         ]
         let systemPrompt = args.systemPrompt ?? defaultSystemPrompts[lfmMode]!
 

@@ -429,11 +429,11 @@ public final class MossTTSModel: Module, SpeechGenerationModel, @unchecked Senda
             config.padTokenID,
             config.audioAssistantGenSlotTokenID,
             config.audioAssistantDelaySlotTokenID,
-            config.audioEndTokenID,
+            config.audioEndTokenID
         ]
         let textKeepInsideAudio = [
             config.audioAssistantGenSlotTokenID,
-            config.audioAssistantDelaySlotTokenID,
+            config.audioAssistantDelaySlotTokenID
         ]
 
         for timeStep in 0 ..< maxNewTokens {
@@ -501,7 +501,7 @@ public final class MossTTSModel: Module, SpeechGenerationModel, @unchecked Senda
             if [
                 config.audioStartTokenID,
                 config.audioAssistantGenSlotTokenID,
-                config.audioAssistantDelaySlotTokenID,
+                config.audioAssistantDelaySlotTokenID
             ].contains(nextTextTokenValue) {
                 audioLengths += 1
             }
@@ -736,7 +736,7 @@ public final class MossTTSModel: Module, SpeechGenerationModel, @unchecked Senda
             }
             conversations = [[
                 userMessage,
-                processor.buildAssistantMessage(audioCodesList: [promptAudioCodes]),
+                processor.buildAssistantMessage(audioCodesList: [promptAudioCodes])
             ]]
         }
 

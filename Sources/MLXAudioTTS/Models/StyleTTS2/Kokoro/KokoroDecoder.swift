@@ -60,11 +60,11 @@ private func kokoroIstft(x: MLXArray, hopLength: Int, winLength: Int) -> MLXArra
         let windowSumArray = totalWsquared[0..<outputStride.shape[0]]
         outputs.append(MLX.concatenated([
             MLXArray.zeros([i * hopLength]), outputStride,
-            MLXArray.zeros([max(0, t - i * hopLength - outputStride.shape[0])]),
+            MLXArray.zeros([max(0, t - i * hopLength - outputStride.shape[0])])
         ]))
         windowSums.append(MLX.concatenated([
             MLXArray.zeros([i * hopLength]), windowSumArray,
-            MLXArray.zeros([max(0, t - i * hopLength - windowSumArray.shape[0])]),
+            MLXArray.zeros([max(0, t - i * hopLength - windowSumArray.shape[0])])
         ]))
     }
 

@@ -527,7 +527,7 @@ final class EchoSpeakerEncoder: Module {
         var hidden = trimmed.reshaped([
             trimmed.shape[0],
             seqLenPatched / patchSize,
-            trimmed.shape[2] * patchSize,
+            trimmed.shape[2] * patchSize
         ])
         hidden = inProj(hidden) / 6
 
@@ -617,7 +617,7 @@ public final class EchoDiT: Module {
             SiLU(),
             Linear(modelSize, modelSize, bias: false),
             SiLU(),
-            Linear(modelSize, modelSize * 3, bias: false),
+            Linear(modelSize, modelSize * 3, bias: false)
         ]))
         self._inProj = ModuleInfo(wrappedValue: Linear(latentSize, modelSize, bias: true))
         self._blocks = ModuleInfo(wrappedValue: (0 ..< numLayers).map { _ in

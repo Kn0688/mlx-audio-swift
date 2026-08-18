@@ -103,7 +103,7 @@ public func mossSampleAssistantTextToken(
 ) throws -> MLXArray {
     let candidateIDs = MLXArray([
         Int32(audioAssistantSlotTokenID),
-        Int32(audioEndTokenID),
+        Int32(audioEndTokenID)
     ]).reshaped([1, 2])
     let candidateScores = takeAlong(textLogits, candidateIDs, axis: -1)
     let sampledCandidate = try mossSampleNextToken(

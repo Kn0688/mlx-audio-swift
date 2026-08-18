@@ -565,7 +565,7 @@ public class LFM2AudioModel: Module, STSModel, @unchecked Sendable {
 
         let skipKeys = [
             "audio_loss_weights", "codebook_offsets", "downsample.", "upsample.",
-            ".num_batches_tracked", "pos_enc.pe", ".freqs",
+            ".num_batches_tracked", "pos_enc.pe", ".freqs"
         ]
 
         for (key, value) in weights {

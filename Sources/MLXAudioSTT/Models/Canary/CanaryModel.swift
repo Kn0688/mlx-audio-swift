@@ -123,7 +123,7 @@ public final class CanaryTokenizer {
             "<|nopnc|>",
             "<|noitn|>",
             "<|notimestamp|>",
-            "<|nodiarize|>",
+            "<|nodiarize|>"
         ]
         tokens.append(contentsOf: languages.map { "<|\($0)|>" })
         return tokens

@@ -741,7 +741,7 @@ public final class IrodoriDiT: Module {
             SiLU(),
             Linear(cfg.modelDim, cfg.modelDim, bias: false),
             SiLU(),
-            Linear(cfg.modelDim, cfg.modelDim * 3, bias: false),
+            Linear(cfg.modelDim, cfg.modelDim * 3, bias: false)
         ]))
 
         self._inProj = ModuleInfo(wrappedValue: Linear(cfg.patchedLatentDim, cfg.modelDim, bias: true))

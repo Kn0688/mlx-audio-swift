@@ -1316,7 +1316,7 @@ private func generateTokenizerJson(
                 "lstrip": tokenInfo["lstrip"] as? Bool ?? false,
                 "rstrip": tokenInfo["rstrip"] as? Bool ?? false,
                 "normalized": tokenInfo["normalized"] as? Bool ?? false,
-                "special": tokenInfo["special"] as? Bool ?? true,
+                "special": tokenInfo["special"] as? Bool ?? true
             ]
             addedTokens.append(entry)
         }
@@ -1340,22 +1340,22 @@ private func generateTokenizerJson(
                             "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
                     ],
                     "behavior": "Isolated",
-                    "invert": false,
+                    "invert": false
                 ] as [String: Any],
                 [
                     "type": "ByteLevel",
                     "add_prefix_space": false,
                     "trim_offsets": true,
-                    "use_regex": false,
-                ] as [String: Any],
-            ] as [[String: Any]],
+                    "use_regex": false
+                ] as [String: Any]
+            ] as [[String: Any]]
         ] as [String: Any],
         "post_processor": NSNull(),
         "decoder": [
             "type": "ByteLevel",
             "add_prefix_space": true,
             "trim_offsets": true,
-            "use_regex": true,
+            "use_regex": true
         ] as [String: Any],
         "model": [
             "type": "BPE",
@@ -1367,8 +1367,8 @@ private func generateTokenizerJson(
             "byte_fallback": false,
             "ignore_merges": false,
             "vocab": vocabDict,
-            "merges": mergeLines,
-        ] as [String: Any],
+            "merges": mergeLines
+        ] as [String: Any]
     ]
 
     let jsonData = try JSONSerialization.data(withJSONObject: tokenizerJson, options: [.sortedKeys])

@@ -63,7 +63,7 @@ final class FishSpeechRotaryEmbedding: @unchecked Sendable {
         let xOdd = reshaped[0..., 0..., 0..., 0..., 1]
         let rotated = MLX.stacked([
             xEven * cosValues - xOdd * sinValues,
-            xOdd * cosValues + xEven * sinValues,
+            xOdd * cosValues + xEven * sinValues
         ], axis: -1)
         return rotated.reshaped(x.shape).asType(x.dtype)
     }
@@ -701,7 +701,7 @@ public final class FishSpeechModel: Module, SpeechGenerationModel, @unchecked Se
                 .text(FishSpeechTextPart(text: "convert the provided text to speech reference to the following:\n\nText:\n")),
                 .text(FishSpeechTextPart(text: taggedPromptTexts.joined(separator: "\n"))),
                 .text(FishSpeechTextPart(text: "\n\nSpeech:\n")),
-                .vq(FishSpeechVQPart(allPromptTokens)),
+                .vq(FishSpeechVQPart(allPromptTokens))
             ]
         } else {
             systemParts = [.text(FishSpeechTextPart(text: "convert the provided text to speech"))]

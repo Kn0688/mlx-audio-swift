@@ -174,7 +174,7 @@ extension SAMAudio {
         for (marker, replacement) in [
             ("weight_ih_l", "Wx"),
             ("weight_hh_l", "Wh"),
-            ("combined_bias_l", "bias"),
+            ("combined_bias_l", "bias")
         ] {
             let token = ".lstm.\(marker)"
             guard let range = result.range(of: token, options: .backwards) else {
@@ -211,7 +211,7 @@ extension SAMAudio {
             "visual_ranker.",
             "text_ranker.",
             "vision_encoder.",
-            "align_masked_video.",
+            "align_masked_video."
         ]
 
         var lstmBiases: [String: [String: MLXArray]] = [:]

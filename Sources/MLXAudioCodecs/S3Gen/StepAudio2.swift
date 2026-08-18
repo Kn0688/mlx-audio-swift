@@ -476,7 +476,7 @@ private final class StepAudio2Flow: Module {
         let conds = MLX.concatenated(
             [
                 prompt.promptFeat,
-                MLXArray.zeros([h.dim(0), generatedMelLen, outputSize]).asType(h.dtype),
+                MLXArray.zeros([h.dim(0), generatedMelLen, outputSize]).asType(h.dtype)
             ],
             axis: 1
         ).transposed(0, 2, 1)

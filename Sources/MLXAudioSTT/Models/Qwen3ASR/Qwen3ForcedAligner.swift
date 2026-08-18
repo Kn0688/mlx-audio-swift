@@ -64,7 +64,7 @@ public struct ForcedAlignResult: Sendable {
             [
                 "text": item.text,
                 "start": item.startTime,
-                "end": item.endTime,
+                "end": item.endTime
             ] as [String: Any]
         }
     }

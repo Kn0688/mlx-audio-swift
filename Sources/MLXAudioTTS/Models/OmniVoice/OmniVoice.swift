@@ -1616,7 +1616,7 @@ public final class OmniVoiceAudioTokenizer: Module {
             "quantizer.",
             "fc2.",
             "semantic_model.",
-            "encoder_semantic.",
+            "encoder_semantic."
         ]
         let keepExact: Set<String> = ["fc.weight", "fc.bias"]
         let dropPrefixes = ["decoder_semantic.", "fc1."]

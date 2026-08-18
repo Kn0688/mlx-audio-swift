@@ -184,7 +184,7 @@ public class MossTTSDelayProcessor {
             ("Quality", quality ?? "None"),
             ("Sound Event", soundEvent ?? "None"),
             ("Ambient Sound", ambientSound ?? "None"),
-            ("Language", language ?? "None"),
+            ("Language", language ?? "None")
         ]
         if config.usesDialogueScenePrompt {
             fields.append(("Scene", scene ?? "None"))
@@ -474,7 +474,7 @@ public class MossTTSDelayProcessor {
                 MLX.concatenated(
                     [
                         MLXArray.zeros([padLength], dtype: .bool),
-                        MLXArray.ones([maxLength - padLength], dtype: .bool),
+                        MLXArray.ones([maxLength - padLength], dtype: .bool)
                     ],
                     axis: 0
                 )

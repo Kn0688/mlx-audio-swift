@@ -291,7 +291,7 @@ public struct CanaryConfig: Decodable, Sendable {
 
     public static let defaultSupportedLanguages = [
         "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu",
-        "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk",
+        "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk"
     ]
 
     public init(

@@ -29,7 +29,7 @@ private let cohereWeightPrefixAliases: [(source: String, target: String)] = [
     ("transf_decoder.embedding.", "decoder.embedding."),
     ("transf_decoder._embedding.", "decoder.embedding."),
     ("transf_decoder.decoder.", "decoder.core."),
-    ("transf_decoder._decoder.", "decoder.core."),
+    ("transf_decoder._decoder.", "decoder.core.")
 ]
 
 private struct CohereCheckpointLoadError: LocalizedError {
@@ -98,7 +98,7 @@ private func cohereQKVSpec(for key: String) -> (prefix: String, part: String, su
         (".linear_v.", "v"),
         (".query_net.", "q"),
         (".key_net.", "k"),
-        (".value_net.", "v"),
+        (".value_net.", "v")
     ] {
         guard let range = key.range(of: needle) else { continue }
         let prefix = String(key[..<range.lowerBound])
@@ -214,14 +214,14 @@ func normalizeCohereWeightKeys(_ weights: [String: MLXArray]) -> [String: MLXArr
         "encoder.subsampling.conv.2.": "encoder.subsampling.conv2.",
         "encoder.subsampling.conv.3.": "encoder.subsampling.conv3.",
         "encoder.subsampling.conv.5.": "encoder.subsampling.conv5.",
-        "encoder.subsampling.conv.6.": "encoder.subsampling.conv6.",
+        "encoder.subsampling.conv.6.": "encoder.subsampling.conv6."
     ]
     let subsamplingKernelShapes = [
         "encoder.subsampling.conv0.weight": [3, 3],
         "encoder.subsampling.conv2.weight": [3, 3],
         "encoder.subsampling.conv3.weight": [1, 1],
         "encoder.subsampling.conv5.weight": [3, 3],
-        "encoder.subsampling.conv6.weight": [1, 1],
+        "encoder.subsampling.conv6.weight": [1, 1]
     ]
 
     for (key, value) in weights {

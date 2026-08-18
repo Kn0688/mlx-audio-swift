@@ -170,11 +170,11 @@ private final class MoonshineAttention: Module {
             let kPass = k[0..., 0..., 0..., rotaryDim...]
             q = MLX.concatenated([
                 (qRot * rotary.0) + (moonshineRotateHalf(qRot) * rotary.1),
-                qPass,
+                qPass
             ], axis: -1)
             k = MLX.concatenated([
                 (kRot * rotary.0) + (moonshineRotateHalf(kRot) * rotary.1),
-                kPass,
+                kPass
             ], axis: -1)
         }
 
