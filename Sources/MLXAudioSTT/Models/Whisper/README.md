@@ -59,7 +59,9 @@ for try await event in model.generateStream(audio: audio) {
 - Input audio should be mono 16 kHz.
 - Whisper consumes a fixed 30 s window; longer audio is split into
   non-overlapping 30 s chunks and joined with a single space. Per-chunk
-  offsets appear as `start` / `end` in `STTOutput.segments`.
+  offsets appear as `start` / `end` in `STTOutput.segments`. Shorter audio
+  is zero-padded to the full window — feeding the encoder the actual
+  (shorter) frame count breaks EOT emission, so the padding is load-bearing.
 - Pass `language` (ISO code or English name) to force the transcription
   language for multilingual variants. Omit it to let Whisper auto-detect.
   The `.en` repos ignore the parameter.
