@@ -712,13 +712,131 @@ final class FireRedASR2TransformerDecoder: Module {
         return tgtWordPrj(hiddenStates[0..., (-1)..., 0...].squeezed(axis: 1))
     }
 
+    /// Number of leading entries in the compiled-step input/output layout
+    /// before the per-layer arrays (token, peRow, writeMask, attnMask).
+    private var compiledStepHeaderCount: Int { 4 }
+
+    /// Compile the whole decode step (embedding -> layers -> layerNorm ->
+    /// projection) into a single graph, eliminating per-op dispatch overhead.
+    ///
+    /// Everything step-dependent is passed as an input array so the graph
+    /// structure is identical at every step:
+    /// - `arrays[0]`: token `[B, 1]` int32
+    /// - `arrays[1]`: positional-encoding row for the current offset `[1, 1, dModel]`
+    /// - `arrays[2]`: write mask `[1, 1, capacity, 1]` (true at the write
+    ///   position) — KV append becomes `MLX.where(writeMask, newK, keys)`,
+    ///   a data dependency instead of slice assignment
+    /// - `arrays[3]`: attention mask `[1, 1, capacity]` (true for valid
+    ///   positions) — attention runs over the full capacity with masked
+    ///   padding instead of a variable-length prefix slice
+    /// - `arrays[4 + i]` / `arrays[4 + nLayers + i]`: per-layer self-attn
+    ///   K/V buffers `[B, nHead, capacity, dK]`
+    /// - `arrays[4 + 2*nLayers + i]` / `arrays[4 + 3*nLayers + i]`: per-layer
+    ///   cross-attn K/V `[B, nHead, Tenc, dK]`
+    ///
+    /// Outputs: `[logits, keys0..., values0...]` (1 + 2 * nLayers arrays);
+    /// the updated K/V are full new buffers produced by the where-scatter.
+    ///
+    /// The graph is traced on the first call and re-traced whenever an input
+    /// shape changes (i.e. once per audio, since capacity/Tenc/beam derive
+    /// from the encoder length).
+    func makeCompiledDecodeStep() -> @Sendable ([MLXArray]) -> [MLXArray] {
+        let header = compiledStepHeaderCount
+        let n = nLayers
+        return compile { [self] arrays in
+            let token = arrays[0]
+            let peRow = arrays[1]
+            let writeMask = arrays[2]
+            let attnMask = arrays[3]
+
+            var hiddenStates = tgtWordEmb(token) * MLXArray(scale) + peRow
+            var updatedKeys: [MLXArray] = []
+            var updatedValues: [MLXArray] = []
+            updatedKeys.reserveCapacity(n)
+            updatedValues.reserveCapacity(n)
+
+            for index in 0..<n {
+                let layer = layerStack[index]
+                let keys = arrays[header + index]
+                let values = arrays[header + n + index]
+                let crossKeys = arrays[header + 2 * n + index]
+                let crossValues = arrays[header + 3 * n + index]
+
+                let xNorm = layer.selfAttnNorm(hiddenStates)
+                let newKeys = layer.selfAttn.projectKeys(xNorm)
+                let newValues = layer.selfAttn.projectValues(xNorm)
+                // Static-shape KV append: the write position is data (the
+                // one-hot mask), so the graph shape never changes per step.
+                let keysOut = MLX.where(writeMask, newKeys, keys)
+                let valuesOut = MLX.where(writeMask, newValues, values)
+                updatedKeys.append(keysOut)
+                updatedValues.append(valuesOut)
+
+                var y = hiddenStates + layer.selfAttn.attend(
+                    queries: layer.selfAttn.projectQueries(xNorm),
+                    keys: keysOut,
+                    values: valuesOut,
+                    mask: attnMask
+                )
+                y = y + layer.crossAttn.attend(
+                    queries: layer.crossAttn.projectQueries(layer.crossAttnNorm(y)),
+                    keys: crossKeys,
+                    values: crossValues
+                )
+                y = y + layer.mlp(layer.mlpNorm(y))
+                hiddenStates = y
+            }
+
+            hiddenStates = layerNormOut(hiddenStates)
+            let logits = tgtWordPrj(hiddenStates[0..., (-1)..., 0...].squeezed(axis: 1))
+            return [logits] + updatedKeys + updatedValues
+        }
+    }
+
+    /// Compiled-graph variant of ``decodeOneStepBuffered(_:crossKV:cache:offset:)``.
+    /// `peRow`, `writeMask` and `attnMask` are the per-step input arrays
+    /// described in ``makeCompiledDecodeStep()``; `cache` is replaced with the
+    /// updated buffers returned by the graph. Returns `nil` if the compiled
+    /// call fails (caller should fall back to the buffer path).
+    func decodeOneStepCompiled(
+        _ token: MLXArray,
+        crossKV: [(keys: MLXArray, values: MLXArray)],
+        cache: inout [FireRedASR2DecoderKVBufferCache],
+        peRow: MLXArray,
+        writeMask: MLXArray,
+        attnMask: MLXArray,
+        compiledStep: ([MLXArray]) -> [MLXArray]
+    ) -> MLXArray? {
+        let n = nLayers
+        var inputs: [MLXArray] = [token, peRow, writeMask, attnMask]
+        inputs.reserveCapacity(compiledStepHeaderCount + 4 * n)
+        for layerCache in cache { inputs.append(layerCache.keys) }
+        for layerCache in cache { inputs.append(layerCache.values) }
+        for kv in crossKV { inputs.append(kv.keys) }
+        for kv in crossKV { inputs.append(kv.values) }
+
+        let outputs = compiledStep(inputs)
+        guard outputs.count == 1 + 2 * n else { return nil }
+
+        for index in 0..<n {
+            cache[index].keys = outputs[1 + index]
+            cache[index].values = outputs[1 + n + index]
+            cache[index].length += 1
+        }
+        return outputs[0]
+    }
+
     func beamSearch(
         encoderOutput: MLXArray,
         beamSize: Int = 3,
         maxLen: Int = 0,
         softmaxSmoothing: Float = 1.25,
         lengthPenalty: Float = 0.6,
-        eosPenalty: Float = 1.0
+        eosPenalty: Float = 1.0,
+        // Compiled decode step: correct but not faster than the buffer path
+        // in benchmarks (the where-scatter over the full capacity adds GPU
+        // work that offsets the dispatch savings), so it stays opt-in.
+        useCompiledStep: Bool = false
     ) -> ([Int32], [Float]) {
         let beamCount = max(1, beamSize)
         // Cap the default decode length at the expected token count
@@ -750,20 +868,70 @@ final class FireRedASR2TransformerDecoder: Module {
         // assignment instead of concatenating (and copying) the full cache.
         // +1 covers the SOS step; the layer step grows the buffer if a
         // longer sequence ever exceeds it.
-        var caches = makeKVBufferCache(batch: beamCount, capacity: maxDecode + 1)
+        let capacity = maxDecode + 1
+        var caches = makeKVBufferCache(batch: beamCount, capacity: capacity)
         var confidences = Array(repeating: [Float](), count: beamCount)
+        // Hoisted scalar arrays used inside the decode loop.
+        let smoothingArray = MLXArray(softmaxSmoothing)
+        let eosPenaltyArray = MLXArray(eosPenalty)
+
+        // Compiled decode step: the whole step runs as one graph. The write
+        // position and valid length are data (one-hot / boolean masks), not
+        // graph structure, so the same traced graph serves every step. All
+        // steps' masks are precomputed once ([capacity, capacity]); the
+        // per-step mask is a row view. Falls back to the buffer path if the
+        // compiled call ever fails.
+        let compiledStep = useCompiledStep ? makeCompiledDecodeStep() : nil
+        var compiledStepActive = compiledStep != nil
+        var writeMaskAll: MLXArray?
+        var attnMaskAll: MLXArray?
+        if compiledStepActive {
+            let positions = MLXArray((0..<capacity).map(Int32.init))
+            let row = positions.expandedDimensions(axis: 1)
+            let col = positions.expandedDimensions(axis: 0)
+            writeMaskAll = (row .== col)
+            attnMaskAll = (row .>= col)
+            eval(writeMaskAll!, attnMaskAll!)
+        }
 
         for step in 0..<maxDecode {
-            let logits = decodeOneStepBuffered(
-                stepToken,
-                crossKV: crossKV,
-                cache: &caches,
-                offset: step
-            )
+            let logits: MLXArray
+            if compiledStepActive, let compiledStep, let writeMaskAll, let attnMaskAll {
+                let peRow = positionalEncoding(length: 1, offset: step)
+                let writeMask = writeMaskAll[step].reshaped([1, 1, capacity, 1])
+                let attnMask = attnMaskAll[step].reshaped([1, 1, capacity])
+                if let compiledLogits = decodeOneStepCompiled(
+                    stepToken,
+                    crossKV: crossKV,
+                    cache: &caches,
+                    peRow: peRow,
+                    writeMask: writeMask,
+                    attnMask: attnMask,
+                    compiledStep: compiledStep
+                ) {
+                    logits = compiledLogits
+                } else {
+                    // Compiled call failed; use the buffer path from here on.
+                    compiledStepActive = false
+                    logits = decodeOneStepBuffered(
+                        stepToken,
+                        crossKV: crossKV,
+                        cache: &caches,
+                        offset: step
+                    )
+                }
+            } else {
+                logits = decodeOneStepBuffered(
+                    stepToken,
+                    crossKV: crossKV,
+                    cache: &caches,
+                    offset: step
+                )
+            }
 
-            var stepScores = logSoftmax(logits / MLXArray(softmaxSmoothing), axis: -1)
+            var stepScores = logSoftmax(logits / smoothingArray, axis: -1)
             if eosPenalty != 1.0 {
-                let scaledEOS = stepScores[0..., eosID..<(eosID + 1)] * MLXArray(eosPenalty)
+                let scaledEOS = stepScores[0..., eosID..<(eosID + 1)] * eosPenaltyArray
                 var pieces: [MLXArray] = []
                 if eosID > 0 {
                     pieces.append(stepScores[0..., 0..<eosID])
@@ -775,7 +943,19 @@ final class FireRedASR2TransformerDecoder: Module {
                 stepScores = MLX.concatenated(pieces, axis: -1)
             }
 
-            let (topScores, topTokens) = Self.topK(stepScores, k: beamCount)
+            let (topScores, topTokens): (MLXArray, MLXArray)
+            if beamCount == 1 {
+                // Greedy: a single argMax beats the full sort in topK.
+                let indices = stepScores.argMax(axis: -1).asType(.int32)
+                    .expandedDimensions(axis: -1)
+                topTokens = indices
+                topScores = takeAlong(stepScores, indices, axis: -1)
+            } else {
+                (topScores, topTokens) = Self.topK(stepScores, k: beamCount)
+            }
+            // Evaluate both in one shot so the two host reads below share a
+            // single graph evaluation instead of syncing twice.
+            MLX.eval(topScores, topTokens)
             let topScoreValues = topScores.asArray(Float.self)
             let topTokenValues = topTokens.asArray(Int32.self)
 
@@ -1020,15 +1200,18 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         language: String? = nil
     ) -> STTOutput {
         let startTime = CFAbsoluteTimeGetCurrent()
+        let timingEnabled = ProcessInfo.processInfo.environment["FIRERED_TIMING"] == "1"
 
         var features = FireRedASR2Audio.extractFbank(audio)
         if let cmvnMeans, let cmvnIstd {
             features = FireRedASR2Audio.applyCMVN(features, means: cmvnMeans, istd: cmvnIstd)
         }
+        let fbankTime = CFAbsoluteTimeGetCurrent()
 
         let batchedFeatures = features.expandedDimensions(axis: 0)
         let encoderOutput = encoder(batchedFeatures)
         eval(encoderOutput)
+        let encoderTime = CFAbsoluteTimeGetCurrent()
 
         let (sequence, confidenceScores) = decoder.beamSearch(
             encoderOutput: encoderOutput,
@@ -1038,6 +1221,13 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             lengthPenalty: lengthPenalty,
             eosPenalty: eosPenalty
         )
+        if timingEnabled {
+            let decodeTime = CFAbsoluteTimeGetCurrent()
+            let line = String(
+                format: "TIMING fbank=%.3f encoder=%.3f decode=%.3f",
+                fbankTime - startTime, encoderTime - fbankTime, decodeTime - encoderTime)
+            FileHandle.standardError.write((line + "\n").data(using: .utf8)!)
+        }
 
         let trimmedSequence: [Int32]
         if let eosIndex = sequence.firstIndex(where: { Int($0) == config.eosID }) {

@@ -4143,6 +4143,34 @@ struct FireRedASR2Tests {
         #expect(zip(confidences, expectedConfidences).allSatisfy { abs($0 - $1) < 1e-5 })
     }
 
+    @Test func beamSearchCompiledMatchesBaselineOutput() {
+        MLXRandom.seed(42)
+        let config = FireRedASR2Config(
+            odim: 32,
+            dModel: 16,
+            encoder: FireRedASR2EncoderConfig(
+                nLayers: 1, nHead: 4, dModel: 16, kernelSize: 15, peMaxlen: 128),
+            decoder: FireRedASR2DecoderConfig(
+                nLayers: 2, nHead: 4, dModel: 16, peMaxlen: 128)
+        )
+        let model = FireRedASR2Model(config)
+        eval(model)
+
+        // Same fixture as beamSearchMatchesBaselineOutput, but through the
+        // compiled decode step: it must reproduce the pinned output exactly.
+        let encoderOutput = MLXRandom.normal([1, 12, 16])
+        let (sequence, confidences) = model.decoder.beamSearch(
+            encoderOutput: encoderOutput, beamSize: 3, useCompiledStep: true)
+
+        #expect(sequence == [3, 3, 1, 14, 9, 4, 4, 4])
+        let expectedConfidences: [Float] = [
+            0.10417141, 0.09205305, 0.07174433, 0.07743147,
+            0.08286833, 0.058846395, 1.0, 1.0,
+        ]
+        #expect(confidences.count == expectedConfidences.count)
+        #expect(zip(confidences, expectedConfidences).allSatisfy { abs($0 - $1) < 1e-5 })
+    }
+
     @Test func bufferCacheMatchesConcatCache() {
         MLXRandom.seed(42)
         let config = FireRedASR2Config(
@@ -4188,6 +4216,77 @@ struct FireRedASR2Tests {
             )).item(Float.self)
             let valuesDiff = MLX.max(MLX.abs(
                 bufferCache[layer].values[0..., 0..., prefix, 0...] - concatCache[layer]!.values
+            )).item(Float.self)
+            #expect(keysDiff < 1e-5)
+            #expect(valuesDiff < 1e-5)
+        }
+    }
+
+    @Test func compiledStepMatchesBufferStep() {
+        MLXRandom.seed(42)
+        let config = FireRedASR2Config(
+            odim: 32,
+            dModel: 16,
+            encoder: FireRedASR2EncoderConfig(
+                nLayers: 1, nHead: 4, dModel: 16, kernelSize: 15, peMaxlen: 128),
+            decoder: FireRedASR2DecoderConfig(
+                nLayers: 2, nHead: 4, dModel: 16, peMaxlen: 128)
+        )
+        let model = FireRedASR2Model(config)
+        eval(model)
+
+        let encoderOutput = MLXRandom.normal([1, 12, 16])
+        let crossKV = model.crossAttnKV(encoderOutput: encoderOutput)
+
+        // Drive the same token sequence through the buffer step and the
+        // compiled step; logits must agree at every step. Masked padding in
+        // the compiled path contributes exactly zero attention weight, so
+        // the two paths should match to float precision.
+        let tokenSequence: [Int32] = [Int32(config.sosID), 5, 7, 11, 3, 9, 2]
+        let capacity = tokenSequence.count + 1
+        var bufferCache = model.decoder.makeKVBufferCache(batch: 1, capacity: capacity)
+        var compiledCache = model.decoder.makeKVBufferCache(batch: 1, capacity: capacity)
+        let compiledStep = model.decoder.makeCompiledDecodeStep()
+
+        let positions = MLXArray((0..<capacity).map(Int32.init))
+        let row = positions.expandedDimensions(axis: 1)
+        let col = positions.expandedDimensions(axis: 0)
+        let writeMaskAll = (row .== col)
+        let attnMaskAll = (row .>= col)
+        eval(writeMaskAll, attnMaskAll)
+
+        for (offset, token) in tokenSequence.enumerated() {
+            let stepToken = MLXArray([token]).reshaped([1, 1])
+            let bufferLogits = model.decoder.decodeOneStepBuffered(
+                stepToken, crossKV: crossKV, cache: &bufferCache, offset: offset)
+            let compiledLogits = model.decoder.decodeOneStepCompiled(
+                stepToken,
+                crossKV: crossKV,
+                cache: &compiledCache,
+                peRow: model.decoder.positionalEncoding(length: 1, offset: offset),
+                writeMask: writeMaskAll[offset].reshaped([1, 1, capacity, 1]),
+                attnMask: attnMaskAll[offset].reshaped([1, 1, capacity]),
+                compiledStep: compiledStep
+            )
+
+            #expect(compiledLogits != nil)
+            if let compiledLogits {
+                let maxDiff = MLX.max(MLX.abs(bufferLogits - compiledLogits)).item(Float.self)
+                #expect(maxDiff < 1e-5, "step \(offset): logits diff \(maxDiff)")
+            }
+        }
+
+        // The updated buffers agree with the buffer path over the valid prefix.
+        for layer in 0..<config.decoder.nLayers {
+            #expect(compiledCache[layer].length == tokenSequence.count)
+            let prefix = 0..<tokenSequence.count
+            let keysDiff = MLX.max(MLX.abs(
+                compiledCache[layer].keys[0..., 0..., prefix, 0...]
+                    - bufferCache[layer].keys[0..., 0..., prefix, 0...]
+            )).item(Float.self)
+            let valuesDiff = MLX.max(MLX.abs(
+                compiledCache[layer].values[0..., 0..., prefix, 0...]
+                    - bufferCache[layer].values[0..., 0..., prefix, 0...]
             )).item(Float.self)
             #expect(keysDiff < 1e-5)
             #expect(valuesDiff < 1e-5)
