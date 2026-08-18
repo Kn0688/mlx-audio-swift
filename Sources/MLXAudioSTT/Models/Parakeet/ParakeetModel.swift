@@ -784,7 +784,8 @@ public final class ParakeetModel: Module, STTGenerationModel {
             let pred = logits[b, ..<featLen, 0...]
             let bestTokens = pred.argMax(axis: 1)
 
-            let ids: [Int] = (0..<featLen).map { bestTokens[$0].item(Int.self) }
+            // One host sync for the whole row instead of one `.item` per frame.
+            let ids = bestTokens.asArray(Int32.self).map(Int.init)
             let spans = ParakeetDecodingLogic.ctcSpans(bestTokens: ids, blankToken: blankToken)
             let hypothesis: [ParakeetAlignedToken] = spans.compactMap { span in
                 if ParakeetTokenizer.isSpecialToken(span.token, vocabulary: vocabulary) { return nil }
@@ -1018,7 +1019,21 @@ public extension ParakeetModel {
             weights.merge(shard) { _, new in new }
         }
 
-        let sanitized = sanitize(weights: weights, variant: model.variant)
+        var sanitized = sanitize(weights: weights, variant: model.variant)
+
+        model.computeDType = computeDType
+
+        // Cast floating-point weights to the compute dtype up front so the
+        // checkpoint is loaded once, instead of loading fp32 and then running
+        // a second full parameter pass to cast. Non-float tensors (e.g. uint32
+        // packed quantized weights) pass through untouched; quantized scales
+        // end up in computeDType exactly as the old post-load cast produced.
+        if computeDType != .float32 {
+            for (key, value) in sanitized
+            where value.dtype.isFloatingPoint && value.dtype != computeDType {
+                sanitized[key] = value.asType(computeDType)
+            }
+        }
 
         if let perLayerQuant = quantConfig.perLayerQuantization {
             quantize(model: model) { path, _ in
@@ -1030,21 +1045,6 @@ public extension ParakeetModel {
         }
 
         try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
-
-        model.computeDType = computeDType
-
-        // Cast all floating-point params to computeDType after load.
-        // Skips params already matching target dtype and leaves non-float (e.g. uint32
-        // packed quantized) weights untouched.
-        let casted = Dictionary(
-            uniqueKeysWithValues: model.parameters().flattened().map { key, value -> (String, MLXArray) in
-                guard value.dtype.isFloatingPoint, value.dtype != computeDType else {
-                    return (key, value)
-                }
-                return (key, value.asType(computeDType))
-            }
-        )
-        try model.update(parameters: ModuleParameters.unflattened(casted), verify: .noUnusedKeys)
 
         model.train(false)
         eval(model)

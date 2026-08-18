@@ -3,6 +3,39 @@ import MLX
 import MLXAudioCore
 
 enum ParakeetAudio {
+    /// Window and mel filterbank are pure functions of the preprocessor
+    /// config but were rebuilt (scalar loops) on every call — once per 5 s
+    /// chunk in streaming. Cache them keyed by their parameters.
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var windowCache: [String: MLXArray] = [:]
+    nonisolated(unsafe) private static var melFilterCache: [String: MLXArray] = [:]
+
+    private static func cachedWindow(name: String, winLength: Int, fftLength: Int) -> MLXArray {
+        let key = "\(name)-\(winLength)-\(fftLength)"
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = windowCache[key] { return cached }
+        let window = makeWindow(name: name, winLength: winLength, fftLength: fftLength)
+        windowCache[key] = window
+        return window
+    }
+
+    private static func cachedMelFilters(sampleRate: Int, nFft: Int, nMels: Int) -> MLXArray {
+        let key = "\(sampleRate)-\(nFft)-\(nMels)"
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = melFilterCache[key] { return cached }
+        let filters = melFilters(
+            sampleRate: sampleRate,
+            nFft: nFft,
+            nMels: nMels,
+            norm: "slaney",
+            melScale: .slaney
+        )
+        melFilterCache[key] = filters
+        return filters
+    }
+
     static func logMelSpectrogram(
         _ audio: MLXArray,
         config: ParakeetPreprocessConfig
@@ -22,7 +55,7 @@ enum ParakeetAudio {
             x = MLX.concatenated([first, rest], axis: 0)
         }
 
-        let window = makeWindow(name: config.window, winLength: config.winLength, fftLength: config.nFft)
+        let window = cachedWindow(name: config.window, winLength: config.winLength, fftLength: config.nFft)
         let stftOutput = stft(
             audio: x,
             window: window,
@@ -32,12 +65,10 @@ enum ParakeetAudio {
         )
 
         let power = MLX.abs(stftOutput).square().asType(originalDType)
-        let filters = melFilters(
+        let filters = cachedMelFilters(
             sampleRate: config.sampleRate,
             nFft: config.nFft,
-            nMels: config.features,
-            norm: "slaney",
-            melScale: .slaney
+            nMels: config.features
         )
 
         var mel = MLX.matmul(power, filters.asType(power.dtype))

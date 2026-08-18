@@ -11,10 +11,12 @@
 |---|---|---|---|---|
 | FireRedASR2 (fp32 1.1B) | 0.571 → **0.222**(2.6x) | 1.8s → 1.3s | 5/5 逐字一致 | 11/11 单元测试 |
 | Whisper medium (fp32) | 0.123 → **0.105**(~15%) | 1.4s → 1.2s | 5/5 逐字一致 | 7/7 单元测试 |
+| Parakeet TDT 0.6B (bf16) | 0.0123 → 0.0123(**持平**) | 持平 | 5/5 逐字一致 | Parakeet/Canary/BatchParity 全过 |
 
 测试集:5 个 16kHz wav(afconvert 从 Tests/media 转出，共 64.9s 音频，含
 1.5s~30s 不同时长),Apple Silicon,MLX 默认 GPU device。
-bench 工具:`tools/firered-export/bench`、`tools/whisper-export/bench`。
+bench 工具:`tools/firered-export/bench`、`tools/whisper-export/bench`、
+`tools/parakeet-export/bench`(注意它的参数序是 `bench <wav_dir> <out.jsonl> [model_repo]`,和前两个不同)。
 
 ---
 
@@ -99,7 +101,36 @@ RTF 反而从 0.123 劣化到 0.307。30s padding 是 Whisper 训练范式的一
 
 ---
 
-## 三、方法论(可复用)
+## 三、Parakeet(RTF 持平——本来就够快)
+
+起点是三个模型里最高的：编译融合的 TDT decode step(整个 step 一张
+`compile` 图)、可选编译 encoder、hybrid 批解码、bf16 计算、SDPA + additive
+mask 的 rel-pos 技巧都已就绪。本轮只做清理性质的小项:
+
+1. **`NemoRelPositionalEncoding.calculatePE` 向量化**(9999×512 次 Swift 循环
+   → 外积 + sin/cos)。NeMo 系共享,Canary/NemotronASR 同款受益。
+2. **`ParakeetAudio` 的 window/melFilters 缓存**:原来每次调用重建,
+   `generateStream` 是 5s chunk——每 5 秒音频重建一次 mel 滤波器组。
+3. **CTC 变体解码逐帧 `.item()` → 一次 `asArray`**:30s 音频省 ~375 次 GPU
+   同步。**只影响 CTC 变体**(FastConformer-CTC 类),parakeet-tdt 不走此路。
+4. **加载合并 cast**:原来 fp32 全量 `update` 一遍、再整体 cast bf16 第二遍;
+   现在加载时直接 cast,2.5GB 权重只过一遍。
+
+**结果:热缓存公平对比 RTF 0.0123 → 0.0122,持平。** 收益在 bench 覆盖不到
+的路径(流式 chunk、CTC 变体、NeMo 系加载)。改动行为不变、测试钉死,属于
+"值得留着的清理",不是性能故事。
+
+### 测量陷阱:Metal PSO 预热(重要教训)
+
+首轮 before bench 跑出 RTF 0.0519,其中首个文件的 2.72s 里约 2.4s 是 **Metal
+PSO(pipeline state)首次编译**——系统级缓存、跨进程共享,新 metallib 的第一次
+运行必付。stash 重测热缓存基线后 before 变成 0.0123,与 after 持平。
+**教训:bench 对比必须在同一 metallib 下先暖机一轮,或丢弃首轮数据,
+否则会把 PSO 编译误算成优化收益(差点误报 4 倍)。**
+
+---
+
+## 四、方法论(可复用)
 
 1. **行为固化测试先行(capture-and-pin)**:先用 `print` + 占位断言跑一轮
    抓到基线值，再钉进 `#expect`。本次固化了：位置编码公式、fbank/log-mel
@@ -125,7 +156,7 @@ RTF 反而从 0.123 劣化到 0.307。30s padding 是 Whisper 训练范式的一
    `@main` 的 async main 是 MainActor 隔离,跨隔离返回非 Sendable 类型会报错
    (本次给 `LoadedSTSModel` 补了 `@unchecked Sendable`)。
 
-## 四、后续候选(按预期收益排序)
+## 五、后续候选(按预期收益排序)
 
 1. **FireRedASR2 KV cache 预分配 buffer**(参照 `WhisperLayerCache` 的
    slice-assignment 实现),消掉每步 concat 的 O(T²) 拷贝。
@@ -133,3 +164,6 @@ RTF 反而从 0.123 劣化到 0.307。30s padding 是 Whisper 训练范式的一
 3. Whisper: 运行时层面已没有明显空间,再往下就是量化部署(工具已就绪:
    encoder int8 + decoder int4,embed_tokens 也要量化——它是解码每步最大的
    权重传输)。
+4. Parakeet: 推理侧已榨干(int8 RTF 0.0088 = 114x 实时);若还要压加载时间,
+   可以 profile 一遍 `fromDirectory` 看 safetensors 读取和 `compile` 首 trace
+   的分布。

@@ -3253,6 +3253,61 @@ struct ParakeetSTTTests {
         #expect(mel.ndim == 3)
         #expect(mel.reshaped(-1)[0].item(Float.self).isFinite)
     }
+
+    @Test func melValuesMatchBaseline() {
+        // Real parakeet-tdt-0.6b preprocessor settings; pins exact values so
+        // caching the window/mel filterbank stays value-identical.
+        let config = ParakeetPreprocessConfig(
+            sampleRate: 16000, normalize: "per_feature",
+            windowSize: 0.025, windowStride: 0.01, window: "hann",
+            features: 128, nFft: 512, dither: 0
+        )
+        let count = 16000
+        let samples = (0..<count).map {
+            Float(sin(2.0 * Double.pi * 440.0 * Double($0) / 16000.0))
+        }
+        let mel = ParakeetAudio.logMelSpectrogram(MLXArray(samples), config: config)
+        #expect(mel.shape == [1, 101, 128])
+        let row0 = mel[0, 0, 0..<4].asArray(Float.self)
+        let rowLast = mel[0, mel.shape[1] - 1, 124..<128].asArray(Float.self)
+        // Baseline captured from the pre-optimization implementation.
+        let expectedRow0: [Float] = [4.988636, 5.230588, 5.335512, 5.8603134]
+        let expectedRowLast: [Float] = [6.3744283, 6.3748736, 6.3758073, 6.3769326]
+        #expect(zip(row0, expectedRow0).allSatisfy { abs($0 - $1) < 1e-4 })
+        #expect(zip(rowLast, expectedRowLast).allSatisfy { abs($0 - $1) < 1e-4 })
+    }
+
+    @Test func nemoRelPositionalEncodingMatchesFormula() {
+        let dModel = 16
+        let maxLen = 8
+        let encoding = NemoRelPositionalEncoding(dModel: dModel, maxLen: maxLen, scaleInput: false)
+        let pe = encoding.pe
+        #expect(pe.shape == [1, 2 * maxLen - 1, dModel])
+
+        let values = pe.reshaped([2 * maxLen - 1, dModel]).asArray(Float.self)
+        let logDiv = Float(log(10000.0)) / Float(dModel)
+        for row in 0..<(2 * maxLen - 1) {
+            // Row r holds the sinusoid for offset (maxLen - 1 - r).
+            let pos = Float(maxLen - 1 - row)
+            for c in stride(from: 0, to: dModel, by: 2) {
+                let angle = pos * exp(-Float(c) * logDiv)
+                #expect(abs(values[row * dModel + c] - sin(angle)) < 1e-5)
+                #expect(abs(values[row * dModel + c + 1] - cos(angle)) < 1e-5)
+            }
+        }
+
+        // callAsFunction scales the input and returns 2*length-1 rows
+        // centred on offset 0.
+        let length = 3
+        let x = MLXArray.ones([1, length, dModel], type: Float.self)
+        let (scaled, posEmb) = encoding(x)
+        #expect(posEmb.shape == [1, 2 * length - 1, dModel])
+        let start = (2 * maxLen - 1) / 2 - (length - 1)
+        let maxDiff = MLX.max(MLX.abs(posEmb - pe[0..., start..<(start + 2 * length - 1), 0...]))
+            .item(Float.self)
+        #expect(maxDiff == 0)
+        #expect(MLX.max(MLX.abs(scaled - x)).item(Float.self) == 0)
+    }
 }
 
 struct NemotronASRTests {

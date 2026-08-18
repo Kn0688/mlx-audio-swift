@@ -156,22 +156,31 @@ final class NemoRelPositionalEncoding {
 
     private func calculatePE() {
         let rows = 2 * maxLen - 1
-        var values = [Float](repeating: 0, count: rows * dModel)
         let logDiv = Float(log(10000.0)) / Float(dModel)
 
+        // Row r holds the sinusoid for offset (maxLen-1-r); even column c uses
+        // div = exp(-c * logDiv), interleaved sin/cos. Vectorized: one outer
+        // product + sin/cos instead of a rows x dModel/2 scalar loop.
+        var offsets = [Float](repeating: 0, count: rows)
         for r in 0..<rows {
-            let pos = Float(maxLen - 1 - r)
-            for c in stride(from: 0, to: dModel, by: 2) {
-                let div = exp(-Float(c) * logDiv)
-                let angle = pos * div
-                values[r * dModel + c] = sin(angle)
-                if c + 1 < dModel {
-                    values[r * dModel + c + 1] = cos(angle)
-                }
-            }
+            offsets[r] = Float(maxLen - 1 - r)
+        }
+        var divTerms = [Float](repeating: 0, count: dModel / 2)
+        for i in 0..<(dModel / 2) {
+            divTerms[i] = exp(-Float(2 * i) * logDiv)
         }
 
-        pe = MLXArray(values).reshaped([1, rows, dModel])
+        let angles = MLXArray(offsets).expandedDimensions(axis: 1)
+            * MLXArray(divTerms).expandedDimensions(axis: 0)
+        var encoding = MLX.stacked([MLX.sin(angles), MLX.cos(angles)], axis: -1)
+            .reshaped([rows, 2 * (dModel / 2)])
+        if 2 * (dModel / 2) != dModel {
+            // Odd dModel: the final column stays zero, matching the original
+            // element-wise loop which never writes it.
+            let zeroColumn = MLXArray.zeros([rows, dModel - 2 * (dModel / 2)], type: Float.self)
+            encoding = MLX.concatenated([encoding, zeroColumn], axis: -1)
+        }
+        pe = encoding.expandedDimensions(axis: 0)
         eval(pe)
     }
 
