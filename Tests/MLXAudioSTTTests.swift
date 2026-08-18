@@ -4143,6 +4143,57 @@ struct FireRedASR2Tests {
         #expect(zip(confidences, expectedConfidences).allSatisfy { abs($0 - $1) < 1e-5 })
     }
 
+    @Test func bufferCacheMatchesConcatCache() {
+        MLXRandom.seed(42)
+        let config = FireRedASR2Config(
+            odim: 32,
+            dModel: 16,
+            encoder: FireRedASR2EncoderConfig(
+                nLayers: 1, nHead: 4, dModel: 16, kernelSize: 15, peMaxlen: 128),
+            decoder: FireRedASR2DecoderConfig(
+                nLayers: 2, nHead: 4, dModel: 16, peMaxlen: 128)
+        )
+        let model = FireRedASR2Model(config)
+        eval(model)
+
+        let encoderOutput = MLXRandom.normal([1, 12, 16])
+        let crossKV = model.crossAttnKV(encoderOutput: encoderOutput)
+
+        // Drive the same token sequence through the concat-based step and
+        // the buffer-based step; logits must agree at every step. The buffer
+        // capacity (4) is deliberately smaller than the step count (7) so
+        // the doubling growth fallback is exercised as well.
+        let tokenSequence: [Int32] = [Int32(config.sosID), 5, 7, 11, 3, 9, 2]
+        var concatCache: [FireRedASR2DecoderKVCache?] = []
+        var bufferCache = model.decoder.makeKVBufferCache(batch: 1, capacity: 4)
+
+        for (offset, token) in tokenSequence.enumerated() {
+            let stepToken = MLXArray([token]).reshaped([1, 1])
+            let (concatLogits, newConcatCache) = model.decodeOneStep(
+                stepToken, crossKV: crossKV, cache: concatCache, offset: offset)
+            concatCache = newConcatCache
+            let bufferLogits = model.decoder.decodeOneStepBuffered(
+                stepToken, crossKV: crossKV, cache: &bufferCache, offset: offset)
+
+            let maxDiff = MLX.max(MLX.abs(concatLogits - bufferLogits)).item(Float.self)
+            #expect(maxDiff < 1e-5, "step \(offset): logits diff \(maxDiff)")
+        }
+
+        // The valid buffer prefix holds exactly the concat cache contents.
+        for layer in 0..<config.decoder.nLayers {
+            #expect(bufferCache[layer].length == tokenSequence.count)
+            let prefix = 0..<tokenSequence.count
+            let keysDiff = MLX.max(MLX.abs(
+                bufferCache[layer].keys[0..., 0..., prefix, 0...] - concatCache[layer]!.keys
+            )).item(Float.self)
+            let valuesDiff = MLX.max(MLX.abs(
+                bufferCache[layer].values[0..., 0..., prefix, 0...] - concatCache[layer]!.values
+            )).item(Float.self)
+            #expect(keysDiff < 1e-5)
+            #expect(valuesDiff < 1e-5)
+        }
+    }
+
     @Test func fbankValuesMatchBaseline() {
         let count = 1600
         let samples = (0..<count).map {

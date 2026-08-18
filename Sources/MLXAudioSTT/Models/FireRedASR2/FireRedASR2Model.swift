@@ -428,6 +428,23 @@ public struct FireRedASR2DecoderKVCache {
     }
 }
 
+/// Per-layer self-attention KV cache backed by a preallocated
+/// `[B, nHead, capacity, dK]` buffer. Each decode step writes the new K/V via
+/// slice assignment and attends over the valid prefix `0..<length`, avoiding
+/// the per-step concatenation (full copy) of ``FireRedASR2DecoderKVCache``.
+struct FireRedASR2DecoderKVBufferCache {
+    var keys: MLXArray
+    var values: MLXArray
+    /// Number of valid positions written into the buffers.
+    var length: Int
+
+    init(batch: Int, nHead: Int, dK: Int, capacity: Int) {
+        self.keys = MLXArray.zeros([batch, nHead, capacity, dK], type: Float.self)
+        self.values = MLXArray.zeros([batch, nHead, capacity, dK], type: Float.self)
+        self.length = 0
+    }
+}
+
 final class FireRedASR2DecoderLayer: Module {
     @ModuleInfo(key: "self_attn_norm") var selfAttnNorm: LayerNorm
     @ModuleInfo(key: "self_attn") var selfAttn: FireRedASR2DecoderMultiHeadAttention
@@ -484,6 +501,58 @@ final class FireRedASR2DecoderLayer: Module {
         y = y + mlp(mlpNorm(y))
 
         return (y, FireRedASR2DecoderKVCache(keys: keys, values: values))
+    }
+
+    /// Buffer-backed variant of ``step(_:crossKeys:crossValues:cache:)``:
+    /// appends the token's self-attention K/V into the preallocated buffer
+    /// via slice assignment and attends over the valid prefix, avoiding a
+    /// full cache copy on every decode step. Same math as the concat path.
+    func step(
+        _ x: MLXArray,
+        crossKeys: MLXArray,
+        crossValues: MLXArray,
+        bufferCache: inout FireRedASR2DecoderKVBufferCache
+    ) -> MLXArray {
+        let xNorm = selfAttnNorm(x)
+        let newKeys = selfAttn.projectKeys(xNorm)
+        let newValues = selfAttn.projectValues(xNorm)
+
+        let start = bufferCache.length
+        let end = start + newKeys.shape[2]
+        if bufferCache.keys.shape[2] < end {
+            // Not reached in practice (capacity is sized to the decode
+            // length), but grow instead of corrupting state.
+            let capacity = max(bufferCache.keys.shape[2] * 2, end)
+            let grownKeys = MLXArray.zeros(
+                [bufferCache.keys.shape[0], bufferCache.keys.shape[1], capacity, bufferCache.keys.shape[3]],
+                dtype: bufferCache.keys.dtype
+            )
+            let grownValues = MLXArray.zeros(
+                [bufferCache.values.shape[0], bufferCache.values.shape[1], capacity, bufferCache.values.shape[3]],
+                dtype: bufferCache.values.dtype
+            )
+            grownKeys[0..., 0..., 0..<start, 0...] = bufferCache.keys[0..., 0..., 0..<start, 0...]
+            grownValues[0..., 0..., 0..<start, 0...] = bufferCache.values[0..., 0..., 0..<start, 0...]
+            bufferCache.keys = grownKeys
+            bufferCache.values = grownValues
+        }
+        bufferCache.keys[0..., 0..., start..<end, 0...] = newKeys
+        bufferCache.values[0..., 0..., start..<end, 0...] = newValues
+        bufferCache.length = end
+
+        var y = x + selfAttn.attend(
+            queries: selfAttn.projectQueries(xNorm),
+            keys: bufferCache.keys[0..., 0..., 0..<end, 0...],
+            values: bufferCache.values[0..., 0..., 0..<end, 0...]
+        )
+        y = y + crossAttn.attend(
+            queries: crossAttn.projectQueries(crossAttnNorm(y)),
+            keys: crossKeys,
+            values: crossValues
+        )
+        y = y + mlp(mlpNorm(y))
+
+        return y
     }
 }
 
@@ -603,6 +672,46 @@ final class FireRedASR2TransformerDecoder: Module {
         return (logits, newCaches)
     }
 
+    /// Allocate per-layer self-attention KV buffers ([B, nHead, capacity, dK])
+    /// for buffer-backed incremental decoding. `capacity` should cover the
+    /// maximum number of decode steps (plus the SOS token).
+    func makeKVBufferCache(batch: Int, capacity: Int) -> [FireRedASR2DecoderKVBufferCache] {
+        layerStack.map { layer in
+            FireRedASR2DecoderKVBufferCache(
+                batch: batch,
+                nHead: layer.selfAttn.nHead,
+                dK: layer.selfAttn.dK,
+                capacity: capacity
+            )
+        }
+    }
+
+    /// Buffer-backed variant of ``decodeOneStep(_:crossKV:cache:offset:)``:
+    /// same math, but self-attention K/V are appended in place (slice
+    /// assignment into preallocated buffers) instead of being concatenated
+    /// and copied on every step.
+    func decodeOneStepBuffered(
+        _ token: MLXArray,
+        crossKV: [(keys: MLXArray, values: MLXArray)],
+        cache: inout [FireRedASR2DecoderKVBufferCache],
+        offset: Int
+    ) -> MLXArray {
+        var hiddenStates = tgtWordEmb(token) * MLXArray(scale)
+            + positionalEncoding(length: token.shape[1], offset: offset)
+
+        for (index, layer) in layerStack.enumerated() {
+            hiddenStates = layer.step(
+                hiddenStates,
+                crossKeys: crossKV[index].keys,
+                crossValues: crossKV[index].values,
+                bufferCache: &cache[index]
+            )
+        }
+
+        hiddenStates = layerNormOut(hiddenStates)
+        return tgtWordPrj(hiddenStates[0..., (-1)..., 0...].squeezed(axis: 1))
+    }
+
     func beamSearch(
         encoderOutput: MLXArray,
         beamSize: Int = 3,
@@ -637,17 +746,20 @@ final class FireRedASR2TransformerDecoder: Module {
         var scores = Array(repeating: -Float.greatestFiniteMagnitude, count: beamCount)
         scores[0] = 0
         var isFinished = Array(repeating: false, count: beamCount)
-        var caches = Array<FireRedASR2DecoderKVCache?>(repeating: nil, count: nLayers)
+        // Preallocated per-layer KV buffers: each step appends via slice
+        // assignment instead of concatenating (and copying) the full cache.
+        // +1 covers the SOS step; the layer step grows the buffer if a
+        // longer sequence ever exceeds it.
+        var caches = makeKVBufferCache(batch: beamCount, capacity: maxDecode + 1)
         var confidences = Array(repeating: [Float](), count: beamCount)
 
         for step in 0..<maxDecode {
-            let (logits, newCaches) = decodeOneStep(
+            let logits = decodeOneStepBuffered(
                 stepToken,
                 crossKV: crossKV,
-                cache: caches,
+                cache: &caches,
                 offset: step
             )
-            caches = newCaches
 
             var stepScores = logSoftmax(logits / MLXArray(softmaxSmoothing), axis: -1)
             if eosPenalty != 1.0 {
@@ -723,18 +835,21 @@ final class FireRedASR2TransformerDecoder: Module {
 
             // Reorder the token history and per-layer KV caches only when the
             // beam order actually changed; beam search often keeps the same
-            // order, in which case the gathers are pure overhead.
+            // order, in which case the gathers are pure overhead. Only the
+            // valid prefix of each buffer is gathered and written back; the
+            // remaining capacity stays untouched scratch space.
             let beamOrderChanged = chosen.enumerated().contains { $0.element.beamIndex != $0.offset }
             if beamOrderChanged {
                 let beamIndices = MLXArray(chosen.map { Int32($0.beamIndex) })
                 tokens = take(tokens, beamIndices, axis: 0)
-                caches = caches.map { cache in
-                    cache.map {
-                        FireRedASR2DecoderKVCache(
-                            keys: take($0.keys, beamIndices, axis: 0),
-                            values: take($0.values, beamIndices, axis: 0)
-                        )
-                    }
+                for index in caches.indices {
+                    let prefix = 0..<caches[index].length
+                    let reorderedKeys = take(
+                        caches[index].keys[0..., 0..., prefix, 0...], beamIndices, axis: 0)
+                    let reorderedValues = take(
+                        caches[index].values[0..., 0..., prefix, 0...], beamIndices, axis: 0)
+                    caches[index].keys[0..., 0..., prefix, 0...] = reorderedKeys
+                    caches[index].values[0..., 0..., prefix, 0...] = reorderedValues
                 }
             }
             tokens = MLX.concatenated([tokens, newTokenArray], axis: 1)
