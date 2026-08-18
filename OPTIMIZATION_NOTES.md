@@ -260,8 +260,13 @@ beam=1 恰好正确所以单 beam 没事;默认 beamSize=3 一直踩着。实测
 - **argPartition 替代 argSort**:topK 对 8667 词表全排序,但 GPU 上单 kernel
   开销本来就小,argPartition 收益不确定,没赌。
 - **finished beam 提前踢出 batch**:实现复杂度高,收益取决于提前结束频率。
-- encoder rel-pos attention 换 SDPA:score 是 `AC + relShift(BD)` 两项之和,
-  拆不成单个 QK^T,BD 本来就要物化,换了也省不了。
+- ~~encoder rel-pos attention 换 SDPA~~(2026-08-18 复查:**此结论不完整**):
+  score 虽是 `AC + relShift(BD)` 两项之和,但 SDPA 的 mask 参数是**加性
+  score bias**,可以把 `BD*scale` 当 mask 传入,将 softmax + AV matmul 融进
+  SDPA kernel(decoder 的 attend 已在这么用)。BD 仍要物化,但能省掉
+  `[B,H,T,T]` 的 softmax 中间体和一次独立 matmul 发射,收益修正为"低-中"。
+  同路径上更确定的优化是 relShift 的 concat+reshape 链(每层 ~17MB 搬运
+  ×16 层)改成预计算 gather 索引一次、16 层共享。
 
 ---
 
@@ -539,14 +544,41 @@ metallib 之后第一次跑"的数据都不可作为基线。
 
 ## 六、后续候选(按预期收益排序)
 
-1. ~~FireRedASR2 KV cache 预分配 buffer~~ **已完成(2026-08-18),见第八节。**
-2. **FireRedASR2 finished beam 提前踢出 batch**。
-3. Whisper:运行时层面已没有明显空间,再往下就是量化部署(工具已就绪:
-   encoder int8 + decoder int4,embed_tokens 也要量化——它是解码每步最大的
-   权重传输)。
-4. Parakeet:推理侧已榨干(int8 RTF 0.0088 = 114x 实时);若还要压加载时间,
-   可以 profile 一遍 `fromDirectory` 看 safetensors 读取和 `compile` 首 trace
-   的分布。
+> 2026-08-18 结合运行时代码 + 导出/量化工具链全面复查后重排(两路调查
+> 结论摘要见下)。
+
+**量化/导出侧(工具链已就绪,几乎零开发):**
+
+1. ~~8e4d 量化模型实测~~ **已完成(2026-08-18),见第九节。** 结论:8e4d
+   是甜区(beam3 ~1.8x、beam1 ~3x,beam3 文本与 fp32 逐字一致);
+   bf16 验证为负优化(decode 反而慢 2x,type promotion 每步 upcast 回
+   fp32);int8 居中。
+2. **decoder int4 的精度兜底**:OOD 音频漂移时 group 64→32,或对
+   `tgt_word_prj`/前几层加 int8 per-layer override(机制已支持,不用改代码)。
+   beam1+int4 已观察到 2 处微小文本漂移(见第九节),beam3 无漂移。
+3. ~~encoder 激活 bf16 路径~~ **降级**:分段计时显示 encoder 只占 ~17%
+   (且其中 ~0.5s 是与音频长度无关的固定成本),bf16 激活的端到端收益
+   上限被压到个位数百分比;bf16 权重路径已验证无价值(见第九节)。
+
+**运行时代码侧:**
+
+4. ~~decode step 编译~~ **已调查,阴性结果(2026-08-18),见第十节。**
+   编译本身带来 ~12% 分发收益,但函数式图里 KV 追加只能写成 `MLX.where`
+   全容量 scatter(每步 32 个 buffer 整体复制,~4.2ms),把收益吃成净负。
+   开关保留(`useCompiledStep: false`),MLX 若支持图内原地 scatter 可复测。
+   残留廉价版:只编译循环尾部 logSoftmax+topK(shape 恒定,收益小,未做)。
+5. ~~encoder relShift gather 化~~ **降级**:encoder 只占 17%(第九节),
+   端到端收益上限个位数百分比;但 encoder 有 ~0.5s 与长度无关的固定成本,
+   短音频/流式场景值得单独 profile(第九节)。
+6. ~~顺手级~~ **已完成(2026-08-18,见第十节)**:`MLX.eval(topScores,
+   topTokens)` 合并同步、beam=1 换 argMax、smoothing/eosPenalty 标量提升
+   循环外。未做:beam>1 换 argPartition(<1%,意义不大);`MLXArray(scale)`
+   (存 Module 上会被参数反射当权重,见 CMVN 注释先例,不值得绕)。
+7. **不做**:finished beam 踢出 batch(partial-finish 步数占比估计 <10%,
+   复杂度高);跨文件 batch 推理(改动面巨大,只对吞吐场景有意义)。
+
+**encoder SDPA 加性 mask 融合** softmax+AV(见第一节"放弃/未做的项"的
+修正)收益低-中,排在 relShift 之后,测量 encoder 占比后决定。
 
 ---
 
@@ -579,7 +611,9 @@ metallib 之后第一次跑"的数据都不可作为基线。
 3. **本测试集上转写 5/5 逐字一致、解码步数完全相同**——这套音频上 beam
    没有纠错贡献。但样本只有 5 个,噪声/多人/口音更复杂的真实数据上
    beam=3 的 WER 优势可能才体现;换 greedy 前应拿目标场景数据回归。
-4. 注意 beam=1 完全绕开了 beam 重排/topK 路径,刚修的 `takeAlong` bug
+4. 注意:beam=1 不会触发 beam 重排(`beamOrderChanged` 恒 false),但 topK
+   路径**没有绕开**——`topK(k: 1)` 仍对 8667 词表做全量 argSort(2026-08-18
+   复查修正;此前本节误写为"绕开 topK 路径")。刚修的 `takeAlong` bug
    只在 beam>1 时才有意义。
 
 **测量教训(又一条)**:批量连跑时最后一个文件出现 15~20x 的离谱离群值
@@ -621,3 +655,134 @@ gen_tokens 逐字一致。
 **这台机器上只有两种测量可信:同进程 ABBA 交错微基准,和同位置批式对比;
 跨进程先后跑的 A/B 不可信。** 加上前两条(PSO 预热、批末离群值),bench
 方法论在这台机器上已经是"先怀疑数据,再相信数据"。
+
+---
+
+## 九、量化变体实测 + encoder/decode 分段计时(2026-08-18)
+
+两个测量空白一次填掉:(a) 量化模型从来没有 RTF 数据;(b) encoder/decode
+时间拆分没有数据。库改动只有一处:`generate` 加了 `FIRERED_TIMING=1`
+开关的分段计时(stderr 打 fbank/encoder/decode 三段,无数值行为变化,
+FireRedASR2Tests 12/12 保持绿)。
+
+### 变体与体积(quantize/convert 工具产出,零新开发)
+
+| 变体 | 体积 | 加载 | 说明 |
+|---|---|---|---|
+| fp32 | 4.3G | 1.2-1.8s | 基线 |
+| bf16(convert) | 2.1G | 0.4-0.5s | 纯 dtype cast |
+| int8(8/8, g64) | 1.2G | 0.4s | uniform 量化 |
+| 8e4d(enc8/dec4, g64) | 1.0G | 0.4s | base 8bit + 161 条 decoder 4bit override |
+
+### RTF(同批相对对比;本机当日偏热,fp32 锚 0.24 高于第八节的 0.156,绝对值跨天不可比)
+
+| 变体 | beam3 | beam1 | beam3 文本 vs fp32 | beam1 文本 vs fp32 |
+|---|---|---|---|---|
+| fp32(2 轮锚) | ~0.24 | ~0.12 | — | — |
+| bf16 | 0.323 | 0.198 | 5/5 一致 | 5/5 一致 |
+| int8 | ~0.183 | ~0.052 | 5/5 一致 | 5/5 一致 |
+| **8e4d** | **0.136** | **0.039** | **5/5 逐字一致** | 2 处微 diff |
+
+分段加速(vs fp32 同 beam,清洗离群后):bf16 decode **0.5~0.65x(变慢)**;
+int8 decode 1.28x(b3)/ 2.62x(b1);8e4d decode **1.6-1.9x(b3)/ 3.42x(b1)**,
+encoder(int8 权重)~1.3-1.8x。
+
+beam1+8e4d 的 2 处 diff:`caldy`→`calde`(实际专名是 Kaldi,8e4d 反而更对)、
+noisy_audio 句首多一个 `um`(43→45 token)。**beam3+8e4d 零漂移**——beam
+的容错把 int4 的 logits 噪声吸收掉了,这和 topK bug 不影响转写是同一个机制。
+
+### 结论
+
+1. **8e4d 是甜区,可直接作为部署默认**:beam3 RTF ~1.8x、beam1 ~3x,
+   beam3 文本与 fp32 逐字一致,体积 24%,加载快 3-4x。beam1+int4 有轻微
+   漂移,质量敏感场景用 beam3+8e4d。
+2. **bf16 验证为负优化(旧判断坐实)**:MLX matmul type promotion 每步把
+   bf16 权重 upcast 回 fp32,decode 稳定慢 ~2x(单文件复测确认,同 tokens)。
+   bf16 变体无部署价值;"encoder bf16 激活"候选降级(encoder 只占 17%)。
+3. **累计收益(相对最初 fp32 beam3 RTF 0.571)**:beam3+8e4d ≈ **4.2x**;
+   beam1+8e4d RTF 0.039 ≈ **14.6x**。
+
+### encoder/decode 拆分(fp32 beam3,TIMING 数据)
+
+| 文件 | fbank | encoder | decode | decode 占比 |
+|---|---|---|---|---|
+| conversational_a (13.3s) | 0.024 | 0.621 | 3.151 | 83% |
+| false-turn (10.2s) | 0.003 | 0.588 | 2.009 | 77% |
+| intention (1.5s) | 0.002 | 0.557 | 0.269 | 33% |
+| multi_speaker (30s) | 0.001 | 0.630 | 4.840 | 89% |
+| noisy_audio (10s) | 0.015 | 0.540 | 1.918 | 78% |
+| **合计** | 0.3% | **17%** | **83%** | |
+
+两个关键观察:
+
+- **≥10s 音频 decode 占 77-89%** → 下一轮做 decode step 编译(静态 KV
+  shape + 长度 mask,候选清单第 4 条),encoder 优化(relShift/SDPA)的
+  端到端上限只有 ~17%,降级。量化后 decode 占比更高(8e4d-b3 为 78%),
+  decode 编译的相对收益进一步放大。
+- **encoder 有 ~0.5s 与音频长度几乎无关的固定成本**(1.5s 音频 0.557s vs
+  30s 音频 0.630s)。短音频/流式场景这是主要矛盾,值得单独 profile
+  (疑似固定 shape 的 rel-pos 表切片、conv 子采样、首次 trace 开销)。
+
+### 测量纪律执行记录(本轮新增数据点)
+
+- 批末离群值再次复现(noisy_audio encoder 8x 虚高),单文件复测修正;
+  反向跨进程噪声也观察到一次(8e4d-b3 noisy decode 批式 0.62s vs 单文件
+  1.37s,同 tokens)——**批式数据两个方向都不可全信,离群必须复测**。
+- 共 10 组矩阵 + 14 组单文件复测;每组间 sleep 30s;暖机轮丢弃。
+- bench 数据与复测脚本在 /tmp(bench-*.jsonl、run-bench-matrix.sh、
+  analyze-bench.py),未入库。
+
+---
+
+## 十、decode step 编译:阴性结果 + 顺手级小项(2026-08-18)
+
+第九节的分段计时把 decode 编译列为下一步首选(预期 -20%~-40%)。实现
+完成、正确性全部达标,但**实测不快反慢**,默认关闭——记录为什么。
+
+### 实现(保留在代码里,`useCompiledStep: false` 默认关)
+
+- 静态 shape 化:KV 追加从 slice 赋值改为 `MLX.where(writeMask, newK, keys)`
+  (one-hot 写入位置作为输入数组);自注意力改全 capacity + 布尔长度 mask
+  (复用 attend 的 0/-1e9 加性 mask,masked 位置 softmax 后精确为 0,数值
+  与前缀注意力一致)。每步 mask 从循环外预计算的 `[cap, cap]` 表取行视图。
+- 编译粒度:整个 decode step(embed → 16 层 → layerNorm → tgtWordPrj)一张
+  图,68 个定 shape 输入、33 个输出;trace 首步 22.6ms、稳态提交 1.76ms、
+  每音频 re-trace ~19ms,本身可接受。beam gather/host 逻辑留在图外。
+- 位置:`makeCompiledDecodeStep()`(FireRedASR2Model.swift:743)、
+  `decodeOneStepCompiled`(:801)、beamSearch 开关(:839)。
+
+### 为什么慢(进程内 ABBA,Tenc=750 / cap=249 / beam3 / 141 步)
+
+| 变体 | ms/step | vs buffer |
+|---|---|---|
+| buffer 路径(对照) | ~26.8 | — |
+| compiled 完整图 | ~27.9 | **+4%** |
+| compiled 去 where-scatter | 23.8 | −11% |
+| compiled 去 where 和 mask | 23.6 | −12% |
+
+**编译确实省下 ~12% 分发开销,但 `MLX.where` 形式的 KV scatter 要求每步
+把 32 个 `[3,20,249,64]` buffer 整体复制一遍(~4.2ms/step、122MB),正好
+把收益吃成净负。** 前缀 slice 赋值之所以难进编译图,本质是 MLX 函数式图
+没有"按数据索引的原地 scatter"——这是框架能力边界,不是实现问题。
+若 MLX 未来补上这个能力,开关打开复测即可,~12% 分发收益还在那里。
+
+### 顺手级小项(已落地,默认路径)
+
+- `MLX.eval(topScores, topTokens)` 一次提交合并两次 host 读取(:958);
+- beam=1 用 `argMax` + `takeAlong` 替代 `topK(k: 1)` 全排序(:947-953);
+- `softmaxSmoothing`/`eosPenalty` 标量数组提升到循环外(:875-876)。
+
+### 验证
+
+FireRedASR2Tests **14/14**(主代理复跑确认):新增
+`compiledStepMatchesBufferStep`(编译 vs buffer 逐步 logits < 1e-5)、
+`beamSearchCompiledMatchesBaselineOutput`(编译路径复现钉死序列);所有
+原钉死断言未改。bench:fp32 beam3/beam1、8e4d beam3 抽查,5/5 文本与
+gen_tokens 逐字一致(编译 ON 的轮次文本也一致——正确性无问题只是不快)。
+
+### 教训(第四条)
+
+**"理论上该快"的手段要用分解实验定位再下结论**:如果不是把 where/mask
+逐项剥掉测,就会误报"编译无用"(其实 -12% 是真的)或误报"scatter 无碍"
+(其实它吃掉了全部收益)。阴性结果也值得完整记录——它防止下一个人
+重走这条路,并精确指出了框架侧解锁条件(原地 scatter)。
