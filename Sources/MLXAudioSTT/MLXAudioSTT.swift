@@ -80,6 +80,13 @@ public enum STT {
         case "granite_speech":
             return try await GraniteSpeechModel.fromPretrained(modelRepo, cache: cache)
         default:
+            // resolveModelType falls back to the first dash-component of the repo
+            // name, which is often a meaningless prefix (e.g. "mlx" for
+            // "Kn90688/mlx-parakeet"). Try inferring from the full repo name
+            // before giving up.
+            if let inferred = inferModelType(from: modelRepo), inferred != resolved {
+                return try await loadModel(modelRepo: modelRepo, modelType: inferred, cache: cache)
+            }
             throw STTModelError.unsupportedModelType(resolved)
         }
     }
