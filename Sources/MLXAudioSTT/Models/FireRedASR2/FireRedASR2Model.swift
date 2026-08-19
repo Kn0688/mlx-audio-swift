@@ -1209,7 +1209,9 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         let fbankTime = CFAbsoluteTimeGetCurrent()
 
         let batchedFeatures = features.expandedDimensions(axis: 0)
+        let encoderBuildTime = CFAbsoluteTimeGetCurrent()
         let encoderOutput = encoder(batchedFeatures)
+        let encoderGraphTime = CFAbsoluteTimeGetCurrent()
         eval(encoderOutput)
         let encoderTime = CFAbsoluteTimeGetCurrent()
 
@@ -1224,8 +1226,10 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         if timingEnabled {
             let decodeTime = CFAbsoluteTimeGetCurrent()
             let line = String(
-                format: "TIMING fbank=%.3f encoder=%.3f decode=%.3f",
-                fbankTime - startTime, encoderTime - fbankTime, decodeTime - encoderTime)
+                format: "TIMING fbank=%.3f encoder=%.3f enc_build=%.3f enc_eval=%.3f decode=%.3f",
+                fbankTime - startTime, encoderTime - fbankTime,
+                encoderGraphTime - encoderBuildTime, encoderTime - encoderGraphTime,
+                decodeTime - encoderTime)
             FileHandle.standardError.write((line + "\n").data(using: .utf8)!)
         }
 
@@ -1258,6 +1262,28 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             totalTokens: trimmedSequence.count,
             totalTime: CFAbsoluteTimeGetCurrent() - startTime
         )
+    }
+
+    /// Warms up the inference paths (encoder + incremental decoder) so the
+    /// first real transcription does not pay one-time Metal pipeline (PSO)
+    /// compilation and first-eval costs. Runs `rounds` dummy generations on
+    /// a short synthetic input and discards the results.
+    ///
+    /// Empirically the first ~2 calls in a fresh process carry ~0.5s
+    /// (encoder) and ~3.7s (decoder) of warm-up overhead; steady state is
+    /// reached after ~2 calls regardless of input shape. Call this right
+    /// after loading the model (e.g. at server startup) to move that cost
+    /// off the first user request. Pass the same `beamSize` you plan to
+    /// transcribe with — greedy (1) and beam (>1) use different kernels.
+    public func warmUp(rounds: Int = 2, beamSize: Int = 3) {
+        // 1.5s of low-amplitude noise at 16kHz. Silence decodes to ~0 tokens
+        // and leaves the decode-loop kernels half cold; noise drives a
+        // realistic number of decode steps, warming the loop properly.
+        var dummy = MLXRandom.normal([16000 * 3 / 2]) * MLXArray(Float(0.01))
+        eval(dummy)
+        for _ in 0..<max(rounds, 1) {
+            _ = generate(audio: dummy, beamSize: beamSize)
+        }
     }
 
     public func generateStream(

@@ -4171,6 +4171,26 @@ struct FireRedASR2Tests {
         #expect(zip(confidences, expectedConfidences).allSatisfy { abs($0 - $1) < 1e-5 })
     }
 
+    @Test func warmUpRunsBothBeamPaths() {
+        MLXRandom.seed(42)
+        let config = FireRedASR2Config(
+            odim: 32,
+            dModel: 16,
+            encoder: FireRedASR2EncoderConfig(
+                nLayers: 1, nHead: 4, dModel: 16, kernelSize: 15, peMaxlen: 128),
+            decoder: FireRedASR2DecoderConfig(
+                nLayers: 2, nHead: 4, dModel: 16, peMaxlen: 128)
+        )
+        let model = FireRedASR2Model(config)
+        eval(model)
+
+        // warmUp runs full dummy generates (fbank + encoder + decode loop)
+        // on synthetic silence; both the greedy and beam paths must complete
+        // without error. Outputs are discarded — this only guards crashes.
+        model.warmUp(rounds: 1, beamSize: 1)
+        model.warmUp(rounds: 1, beamSize: 3)
+    }
+
     @Test func bufferCacheMatchesConcatCache() {
         MLXRandom.seed(42)
         let config = FireRedASR2Config(
