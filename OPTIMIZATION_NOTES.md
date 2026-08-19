@@ -6,7 +6,9 @@
 > `ab2f357`(Whisper 优化)、`05bb684`(Whisper 文档)、
 > `8e7edf7`(Parakeet/Nemo 优化)。
 > 2026-08-18 追加:greedy vs beam 实测(第七节)、FireRedASR2 KV buffer
-> 预分配(第八节,含 bench `--beam` 工具改动,未提交)。
+> 预分配(第八节,含 bench `--beam` 工具改动)、量化实测 + 分段计时
+> (第九节)、decode step 编译阴性结果(第十节)、后续跟进项(第十一节)、
+> encoder "固定成本"证伪 + warmUp(第十二节,含 bench `--warmup`)。
 
 ## 结果总览
 
@@ -568,8 +570,9 @@ metallib 之后第一次跑"的数据都不可作为基线。
    开关保留(`useCompiledStep: false`),MLX 若支持图内原地 scatter 可复测。
    残留廉价版:只编译循环尾部 logSoftmax+topK(shape 恒定,收益小,未做)。
 5. ~~encoder relShift gather 化~~ **降级**:encoder 只占 17%(第九节),
-   端到端收益上限个位数百分比;但 encoder 有 ~0.5s 与长度无关的固定成本,
-   短音频/流式场景值得单独 profile(第九节)。
+   端到端收益上限个位数百分比;~~但 encoder 有 ~0.5s 与长度无关的固定成本,
+   短音频/流式场景值得单独 profile~~ **已查清(2026-08-18,第十二节)**:
+   "固定成本"实为进程预热,非每次调用成本;已提供 `warmUp()` 吸收。
 6. ~~顺手级~~ **已完成(2026-08-18,见第十节)**:`MLX.eval(topScores,
    topTokens)` 合并同步、beam=1 换 argMax、smoothing/eosPenalty 标量提升
    循环外。未做:beam>1 换 argPartition(<1%,意义不大);`MLXArray(scale)`
@@ -722,6 +725,9 @@ noisy_audio 句首多一个 `um`(43→45 token)。**beam3+8e4d 零漂移**——
 - **encoder 有 ~0.5s 与音频长度几乎无关的固定成本**(1.5s 音频 0.557s vs
   30s 音频 0.630s)。短音频/流式场景这是主要矛盾,值得单独 profile
   (疑似固定 shape 的 rel-pos 表切片、conv 子采样、首次 trace 开销)。
+  **⚠️ 2026-08-18 第十二节修正:此结论有误。该"固定成本"实为进程
+  预热(PSO 编译 + 首次 eval),热态 encoder 随手长线性增长,1.5s 音频
+  仅 ~0.05s。详见第十二节。**
 
 ### 测量纪律执行记录(本轮新增数据点)
 
@@ -786,3 +792,101 @@ gen_tokens 逐字一致(编译 ON 的轮次文本也一致——正确性无问�
 逐项剥掉测,就会误报"编译无用"(其实 -12% 是真的)或误报"scatter 无碍"
 (其实它吃掉了全部收益)。阴性结果也值得完整记录——它防止下一个人
 重走这条路,并精确指出了框架侧解锁条件(原地 scatter)。
+
+---
+
+## 十一、后续跟进项(Follow-ups)
+
+> 被外部依赖 block 的优化线索。每项记录解锁条件、预期收益和复测步骤,
+> 条件成熟后按步骤复测即可,不需要重新调查。
+
+### 1. decode step 编译转正(等 MLX 图内原地 scatter)
+
+- **状态**:blocked,代码已就绪但默认关(`useCompiledStep: false`,
+  `FireRedASR2Model.swift`)。详见第十节。
+- **解锁条件**(任一,需改 MLX 上游,即 ml-explore/mlx C++ 核心或
+  mlx-swift 的绑定,不是我们仓库能解决的):
+  1. MLX 提供图内安全的原地 scatter / index_put 原语(`buffer[t] = newKV`
+     语义,不物化整 buffer 拷贝);
+  2. 或编译图支持动态 shape(KV 可以直接 concat,不需要全容量 buffer +
+     `MLX.where`)。
+  可考虑去 ml-explore/mlx 提 issue 询问动态 shape 编译路线图。
+- **预期收益**(基于第十节分解实测,不是猜测):
+  - 每步 decode 省 ~12% 分发开销(26.8ms → 23.6ms);
+  - 端到端:长音频(≥10s,decode 占 77-89%)约再快 8-11%,8e4d+beam3
+    的 RTF ~0.136 预计可到 ~0.12;短音频收益小(decode 占比低,且
+    encoder 稳态成本本就只有 ~0.027s/秒音频,见第十二节);
+  - 附加收益:消掉每步 122MB(32 个 `[3,20,249,64]` buffer)的内存
+    搬运,降低带宽压力和热节流风险,利好持续解码与并发场景。
+- **复测步骤**:
+  1. 升级 mlx-swift 后,确认上述能力之一已进入 release;
+  2. 打开 `useCompiledStep: true`,跑 `compiledStepMatchesBufferStep`
+     和 `beamSearchCompiledMatchesBaselineOutput`(钉死测试,须全绿);
+  3. 微基准:同进程 ABBA 交错对比 compiled vs buffer 单步耗时(沿用
+     第十节的微基准方法);
+  4. 端到端:bench 矩阵(fp32/8e4d × beam1/beam3),同位置批式对比,
+     离群单文件复测(测量纪律见第五/九节);
+  5. 转正标准:端到端净收益 ≥ 5% 且文本一致,再把默认值改为 true。
+
+---
+
+## 十二、encoder "0.5s 固定成本" 证伪 + warmUp()(2026-08-18)
+
+第九节曾下结论"encoder 有 ~0.5s 与音频长度无关的固定成本,短音频/流式
+场景的主要矛盾"。本轮细查后**证伪**:它是进程预热,不是每次调用的固定
+成本。已修正第九节,并提供 `warmUp()` 把预热从首个用户请求挪到加载后。
+
+### 调查方法
+
+1. TIMING 把 encoder 拆成 `enc_build`(lazy 构图)与 `enc_eval`(执行):
+   build 仅 1-2ms,0.5s 全在 eval —— 排除"Swift 侧图构建开销"嫌疑。
+2. 构造**同形状重复矩阵**区分"第几次调用"与"多长输入"两个变量:
+   `/tmp/firered-prof`(1.5s×3、10s×2、30s×2)正序,`/tmp/firered-prof2`
+   (30s、13s、1.5s×3)反序。
+
+### 数据(冷进程,fp32 beam3)
+
+正序(1.5s 起步):
+
+| 调用序 | 文件 | enc_eval | decode |
+|---|---|---|---|
+| 1 | 1.5s | 0.546 | 3.968 |
+| 2 | 1.5s(同形状) | 0.460 | 0.284 |
+| 3 | 1.5s(同形状) | **0.047** | 0.284 |
+| 4 | 10s(新形状) | 0.242 | 1.791 |
+| 6 | 30s(新形状) | 0.764 | 5.017 |
+
+反序(30s 起步):第 1 次调用 30s enc 0.830;第 4/5 次调用 1.5s 仅
+0.144 / 0.041。**慢不慢取决于"第几次调用",不取决于输入长度** ——
+预热实锤。
+
+### 结论
+
+1. **热态 encoder 随手长线性,无显著截距**:1.5s→0.04s、10s→0.16-0.24s、
+   30s→0.76-0.86s(约 0.027s/秒音频)。第九节的 0.557s(1.5s)是矩阵
+   每配置一个进程、短文件恰好排在预热窗口内(前 ~2 次调用)的误读。
+2. 预热构成:Metal PSO 编译 + 首次 eval + 分配器,前 ~2 次调用摊销完,
+   且**热后对新形状不再慢**(b1 新形状 0.242 即稳态)。decode 预热更贵:
+   首次 3.97s vs 稳态 0.28s;首次调用总预热 ~4.2s。
+3. **`warmUp(rounds: Int = 2, beamSize: Int = 3)`**(`FireRedASR2Model`):
+   加载后跑 2 轮 1.5s 低幅噪声 dummy generate(~1.3s)。`beamSize` 要与
+   实际转写一致 —— greedy 和 beam 是不同的内核路径。
+   - 效果:首个真实调用 encoder 0.546 → **0.040**(全热);decode
+     3.97 → **0.79**(残存 ~0.5s 形状相关成本,dummy 的短解码覆盖不了,
+     第二次真实调用即达稳态 0.25)。
+   - dummy 用噪声不用静音:静音解码 ~0 token,decode 回路半冷(首轮
+     dummy decode 0.29s 说明噪声驱动了真实步数)。
+4. bench 新增 `--warmup`(FireRedASR2):得到不含预热的稳态计时。此前
+   所有批式 RTF 对短文件略偏悲观(含预热摊入)。
+
+### 验证
+
+- FireRedASR2Tests **15/15**(新增 `warmUpRunsBothBeamPaths`,greedy +
+  beam 两路径不崩)。
+- `bench --warmup` 7 文件文本与冷跑逐字一致。
+
+### 教训(第五条)
+
+**"长度无关的固定成本"要先分离调用序号与输入形状**:同形状重复 + 反序
+对照各一轮,就能看出耗时是"第几次调用"的函数(预热)而不是"多长输入"
+的函数(固定成本)。每配置一个进程的批式矩阵会把预热误读成固定成本。
