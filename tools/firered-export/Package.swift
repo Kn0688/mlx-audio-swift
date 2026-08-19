@@ -21,6 +21,16 @@ let package = Package(
             path: "Sources/bench"
         ),
         .executableTarget(
+            name: "longform",
+            dependencies: [
+                .product(name: "MLXAudioSTT", package: "mlx-audio-swift"),
+                .product(name: "MLXAudioCore", package: "mlx-audio-swift"),
+                .product(name: "MLXAudioVAD", package: "mlx-audio-swift"),
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Sources/longform"
+        ),
+        .executableTarget(
             name: "convert",
             dependencies: [
                 .product(name: "MLX", package: "mlx-swift"),
