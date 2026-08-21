@@ -362,15 +362,19 @@ final class FireRedASR2DecoderMultiHeadAttention: Module {
 
     /// Attention over pre-projected queries/keys/values in [B, nHead, T, dK]
     /// layout; returns [B, Tq, dModel] after the output projection.
+    /// `mask` is a boolean [B, Tk] valid-position mask; `additiveMask` is the
+    /// precomputed additive equivalent ([B, 1, 1, Tk], 0 / -1e9) — pass it to
+    /// skip rebuilding the additive mask on every call in a decode loop.
     func attend(
         queries qProj: MLXArray,
         keys kProj: MLXArray,
         values vProj: MLXArray,
-        mask: MLXArray? = nil
+        mask: MLXArray? = nil,
+        additiveMask: MLXArray? = nil
     ) -> MLXArray {
         let batch = qProj.shape[0]
 
-        let additiveMask = mask.map {
+        let additive = additiveMask ?? mask.map {
             let zero = MLXArray.zeros($0.shape, dtype: qProj.dtype)
             let negInf = MLXArray.full($0.shape, values: MLXArray(Float(-1e9)), dtype: qProj.dtype)
             return MLX.where($0, zero, negInf).expandedDimensions(axis: 1)
@@ -380,7 +384,7 @@ final class FireRedASR2DecoderMultiHeadAttention: Module {
             keys: kProj,
             values: vProj,
             scale: scale,
-            mask: additiveMask
+            mask: additive
         )
         var output = attended
         output = output.transposed(0, 2, 1, 3).reshaped([batch, qProj.shape[2], nHead * dK])
@@ -583,7 +587,8 @@ final class FireRedASR2DecoderLayer: Module {
         _ x: MLXArray,
         crossKeys: MLXArray,
         crossValues: MLXArray,
-        bufferCache: inout FireRedASR2DecoderKVBufferCache
+        bufferCache: inout FireRedASR2DecoderKVBufferCache,
+        crossMask: MLXArray? = nil
     ) -> MLXArray {
         let xNorm = selfAttnNorm(x)
         let (queries, newKeys, newValues) = selfAttn.projectQKV(xNorm)
@@ -619,7 +624,8 @@ final class FireRedASR2DecoderLayer: Module {
         y = y + crossAttn.attend(
             queries: crossAttn.projectQueries(crossAttnNorm(y)),
             keys: crossKeys,
-            values: crossValues
+            values: crossValues,
+            additiveMask: crossMask
         )
         y = y + mlp(mlpNorm(y))
 
@@ -765,7 +771,8 @@ final class FireRedASR2TransformerDecoder: Module {
         _ token: MLXArray,
         crossKV: [(keys: MLXArray, values: MLXArray)],
         cache: inout [FireRedASR2DecoderKVBufferCache],
-        offset: Int
+        offset: Int,
+        crossMask: MLXArray? = nil
     ) -> MLXArray {
         var hiddenStates = tgtWordEmb(token) * MLXArray(scale)
             + positionalEncoding(length: token.shape[1], offset: offset)
@@ -775,7 +782,8 @@ final class FireRedASR2TransformerDecoder: Module {
                 hiddenStates,
                 crossKeys: crossKV[index].keys,
                 crossValues: crossKV[index].values,
-                bufferCache: &cache[index]
+                bufferCache: &cache[index],
+                crossMask: crossMask
             )
         }
 
@@ -1157,6 +1165,280 @@ final class FireRedASR2TransformerDecoder: Module {
         let sequence = Array(bestTokens.dropFirst())
         return (sequence, confidences[bestBeam])
     }
+
+    /// Batched beam search over N independent segments at once. Batch rows are
+    /// (segment, beam) pairs in segment-major order; cross-attention K/V are
+    /// projected once from the padded encoder outputs and padded frames are
+    /// masked out of cross-attention. Each segment runs the exact beam logic
+    /// of ``beamSearch(encoderOutput:...)``; a segment that finishes (all
+    /// beams at EOS) or reaches its own decode cap stops extending while the
+    /// rest of the batch continues. Decode is dispatch-bound (~350 tiny
+    /// kernels per step), so batching N segments costs about the same per
+    /// step as one — the win is N tokens per dispatch.
+    ///
+    /// - Parameters:
+    ///   - encoderOutput: Padded encoder outputs, [N, Tmax, dModel].
+    ///   - validMask: Boolean [N, Tmax], true at real (non-padding) frames.
+    ///   - maxLens: Optional per-segment decode caps; entries <= 0 derive the
+    ///     cap from the segment's valid frame count (same heuristic as the
+    ///     single-segment path).
+    /// - Returns: Per-segment (sequence, confidences), SOS stripped.
+    func beamSearchBatch(
+        encoderOutput: MLXArray,
+        validMask: MLXArray,
+        beamSize: Int = 3,
+        maxLens: [Int] = [],
+        softmaxSmoothing: Float = 1.25,
+        lengthPenalty: Float = 0.6,
+        eosPenalty: Float = 1.0
+    ) -> [(sequence: [Int32], confidences: [Float])] {
+        let segmentCount = encoderOutput.shape[0]
+        let beamCount = max(1, beamSize)
+        let batch = segmentCount * beamCount
+
+        let validCounts = validMask.asType(.int32).sum(axis: 1).asArray(Int32.self)
+        let caps: [Int] = (0..<segmentCount).map { index in
+            if index < maxLens.count, maxLens[index] > 0 { return maxLens[index] }
+            let t = Int(validCounts[index])
+            return min(t, t * 4 / 100 * 8 + 8)
+        }
+        let maxDecode = caps.max() ?? 0
+        guard maxDecode > 0 else {
+            return [(sequence: [Int32], confidences: [Float])](
+                repeating: ([], []), count: segmentCount)
+        }
+
+        // Cross-attention K/V: project the padded batch once, then tile the
+        // beam dimension in segment-major order (s0b0, s0b1, ..., s1b0, ...)
+        // via repeat along a new axis 1 (not axis 0 — that would produce
+        // s0..sN, s0..sN, ... which scrambles the (segment, beam) pairing).
+        func tileBeams(_ x: MLXArray) -> MLXArray {
+            guard beamCount > 1 else { return x }
+            let tiled = MLX.repeated(x.expandedDimensions(axis: 1), count: beamCount, axis: 1)
+            var flatShape = x.shape
+            flatShape[0] = batch
+            return tiled.reshaped(flatShape)
+        }
+        var crossKV = crossAttnKV(encoderOutput: encoderOutput)
+        crossKV = crossKV.map { (keys: tileBeams($0.keys), values: tileBeams($0.values)) }
+
+        // Additive cross-attention mask, computed once: [B, 1, 1, Tmax].
+        let crossMask: MLXArray? = {
+            let boolMask = tileBeams(validMask)  // [B, Tmax]
+            let zero = MLXArray.zeros(boolMask.shape, dtype: .float32)
+            let negInf = MLXArray.full(
+                boolMask.shape, values: MLXArray(Float(-1e9)), dtype: .float32)
+            let additive = MLX.where(boolMask, zero, negInf)
+                .expandedDimensions(axis: 1)
+                .expandedDimensions(axis: 1)
+            eval(additive)
+            return additive
+        }()
+
+        var stepToken = MLX.full([batch, 1], values: Int32(sosID), type: Int32.self)
+        var tokens = stepToken
+        var scores = [Float](repeating: -Float.greatestFiniteMagnitude, count: batch)
+        for segment in 0..<segmentCount { scores[segment * beamCount] = 0 }
+        var isFinished = [Bool](repeating: false, count: batch)
+        var segmentDone = [Bool](repeating: false, count: segmentCount)
+        var caches = makeKVBufferCache(batch: batch, capacity: maxDecode + 1)
+        var confidences = [[Float]](repeating: [], count: batch)
+        let smoothingArray = MLXArray(softmaxSmoothing)
+        let eosPenaltyArray = MLXArray(eosPenalty)
+
+        struct Candidate {
+            let totalScore: Float
+            let beamIndex: Int
+            let token: Int32
+            let tokenScore: Float
+        }
+
+        for step in 0..<maxDecode {
+            let logits = decodeOneStepBuffered(
+                stepToken,
+                crossKV: crossKV,
+                cache: &caches,
+                offset: step,
+                crossMask: crossMask
+            )
+
+            var stepScores = logSoftmax(logits / smoothingArray, axis: -1)
+            if eosPenalty != 1.0 {
+                let scaledEOS = stepScores[0..., eosID..<(eosID + 1)] * eosPenaltyArray
+                var pieces: [MLXArray] = []
+                if eosID > 0 {
+                    pieces.append(stepScores[0..., 0..<eosID])
+                }
+                pieces.append(scaledEOS)
+                if eosID + 1 < stepScores.shape[1] {
+                    pieces.append(stepScores[0..., (eosID + 1)...])
+                }
+                stepScores = MLX.concatenated(pieces, axis: -1)
+            }
+
+            let (topScores, topTokens): (MLXArray, MLXArray)
+            if beamCount == 1 {
+                let indices = stepScores.argMax(axis: -1).asType(.int32)
+                    .expandedDimensions(axis: -1)
+                topTokens = indices
+                topScores = takeAlong(stepScores, indices, axis: -1)
+            } else {
+                (topScores, topTokens) = Self.topK(stepScores, k: beamCount)
+            }
+            MLX.eval(topScores, topTokens)
+            let topScoreValues = topScores.asArray(Float.self)
+            let topTokenValues = topTokens.asArray(Int32.self)
+
+            var chosenTokens = [Int32](repeating: Int32(eosID), count: batch)
+            var chosenBeams = [Int](repeating: 0, count: batch)
+            var chosenScores = [Float](repeating: -Float.greatestFiniteMagnitude, count: batch)
+            var chosenTokenScores = [Float](repeating: 0, count: batch)
+            var beamOrderChanged = false
+
+            for segment in 0..<segmentCount {
+                let rowBase = segment * beamCount
+                if segmentDone[segment] {
+                    // Capped or finished: freeze scores, keep appending EOS.
+                    for beam in 0..<beamCount {
+                        chosenBeams[rowBase + beam] = beam
+                        chosenScores[rowBase + beam] = scores[rowBase + beam]
+                    }
+                    continue
+                }
+
+                var candidates: [Candidate] = []
+                candidates.reserveCapacity(beamCount * beamCount)
+                for beam in 0..<beamCount {
+                    let row = rowBase + beam
+                    if isFinished[row] {
+                        candidates.append(
+                            Candidate(
+                                totalScore: scores[row], beamIndex: beam,
+                                token: Int32(eosID), tokenScore: 0))
+                        for _ in 1..<beamCount {
+                            candidates.append(
+                                Candidate(
+                                    totalScore: -Float.greatestFiniteMagnitude,
+                                    beamIndex: beam, token: Int32(eosID),
+                                    tokenScore: -Float.greatestFiniteMagnitude))
+                        }
+                        continue
+                    }
+                    for rank in 0..<beamCount {
+                        let flatIndex = row * beamCount + rank
+                        let tokenScore = topScoreValues[flatIndex]
+                        candidates.append(
+                            Candidate(
+                                totalScore: scores[row] + tokenScore,
+                                beamIndex: beam,
+                                token: topTokenValues[flatIndex],
+                                tokenScore: tokenScore))
+                    }
+                }
+
+                candidates.sort { $0.totalScore > $1.totalScore }
+                for (rank, candidate) in candidates.prefix(beamCount).enumerated() {
+                    let row = rowBase + rank
+                    chosenTokens[row] = candidate.token
+                    chosenBeams[row] = candidate.beamIndex
+                    chosenScores[row] = candidate.totalScore
+                    chosenTokenScores[row] = candidate.tokenScore
+                    if candidate.beamIndex != rank { beamOrderChanged = true }
+                }
+            }
+
+            let newTokenArray = MLXArray(chosenTokens).reshaped([batch, 1])
+
+            // Reorder token history and KV caches only when some segment's
+            // beam order changed (see beamSearch for why the gather is gated).
+            if beamOrderChanged {
+                var flatIndices = [Int32]()
+                flatIndices.reserveCapacity(batch)
+                for segment in 0..<segmentCount {
+                    let rowBase = segment * beamCount
+                    for beam in 0..<beamCount {
+                        flatIndices.append(Int32(rowBase + chosenBeams[rowBase + beam]))
+                    }
+                }
+                let beamIndices = MLXArray(flatIndices)
+                tokens = take(tokens, beamIndices, axis: 0)
+                for index in caches.indices {
+                    let prefix = 0..<caches[index].length
+                    let reorderedKeys = take(
+                        caches[index].keys[0..., 0..., prefix, 0...], beamIndices, axis: 0)
+                    let reorderedValues = take(
+                        caches[index].values[0..., 0..., prefix, 0...], beamIndices, axis: 0)
+                    caches[index].keys[0..., 0..., prefix, 0...] = reorderedKeys
+                    caches[index].values[0..., 0..., prefix, 0...] = reorderedValues
+                }
+            }
+            tokens = MLX.concatenated([tokens, newTokenArray], axis: 1)
+            stepToken = newTokenArray
+
+            var nextFinished = [Bool](repeating: false, count: batch)
+            var nextConfidences = [[Float]](repeating: [], count: batch)
+            var allDone = true
+            for segment in 0..<segmentCount {
+                let rowBase = segment * beamCount
+                var segmentFinished = true
+                for beam in 0..<beamCount {
+                    let row = rowBase + beam
+                    scores[row] = chosenScores[row]
+                    if segmentDone[segment] {
+                        nextFinished[row] = true
+                        nextConfidences[row] = confidences[row]
+                    } else {
+                        nextFinished[row] = Int(chosenTokens[row]) == eosID
+                        nextConfidences[row] = confidences[rowBase + chosenBeams[row]]
+                        nextConfidences[row].append(exp(chosenTokenScores[row]))
+                    }
+                    if !nextFinished[row] { segmentFinished = false }
+                }
+                if !segmentDone[segment] {
+                    segmentDone[segment] = segmentFinished || (step + 1) >= caps[segment]
+                }
+                if !segmentDone[segment] { allDone = false }
+            }
+            isFinished = nextFinished
+            confidences = nextConfidences
+
+            if allDone { break }
+        }
+
+        let tokenValues = tokens.asArray(Int32.self)
+        let seqLen = tokens.shape[1]
+
+        var results: [(sequence: [Int32], confidences: [Float])] = []
+        results.reserveCapacity(segmentCount)
+        for segment in 0..<segmentCount {
+            let rowBase = segment * beamCount
+            var bestBeam = 0
+            var bestScore = -Float.greatestFiniteMagnitude
+            for beam in 0..<beamCount {
+                let row = rowBase + beam
+                let rowStart = row * seqLen
+                let beamTokens = tokenValues[rowStart..<(rowStart + seqLen)]
+                let length = beamTokens.reduce(into: 0) { count, token in
+                    if Int(token) != eosID { count += 1 }
+                }
+                let finalScore: Float
+                if lengthPenalty > 0 {
+                    let penalty = pow((5.0 + Float(length)) / 6.0, lengthPenalty)
+                    finalScore = scores[row] / penalty
+                } else {
+                    finalScore = scores[row]
+                }
+                if finalScore > bestScore {
+                    bestScore = finalScore
+                    bestBeam = beam
+                }
+            }
+            let rowStart = (rowBase + bestBeam) * seqLen
+            let bestTokens = tokenValues[rowStart..<(rowStart + seqLen)]
+            results.append((Array(bestTokens.dropFirst()), confidences[rowBase + bestBeam]))
+        }
+        return results
+    }
 }
 
 private struct FireRedASR2CMVN: Decodable {
@@ -1334,6 +1616,99 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         )
     }
 
+    /// Batched variant of ``generate(audio:beamSize:...)``: encodes each
+    /// segment separately (the conformer encoder has no padding mask), then
+    /// decodes all segments in one batched beam search — padded encoder
+    /// frames are masked out of cross-attention. Autoregressive decoding is
+    /// dispatch-bound, so one batched step costs about the same as a
+    /// single-segment step; batching N segments multiplies throughput by up
+    /// to N at the price of ~N x the per-segment KV memory (~330 MB per
+    /// 20-second segment at beam 3).
+    ///
+    /// Results are positionally aligned with the input segments.
+    public func generateBatch(
+        audio segments: [MLXArray],
+        beamSize: Int = 3,
+        softmaxSmoothing: Float = 1.25,
+        lengthPenalty: Float = 0.6,
+        eosPenalty: Float = 1.0,
+        maxLen: Int = 0,
+        language: String? = nil
+    ) -> [STTOutput] {
+        let startTime = CFAbsoluteTimeGetCurrent()
+        guard !segments.isEmpty else { return [] }
+        if segments.count == 1 {
+            return [generate(
+                audio: segments[0], beamSize: beamSize,
+                softmaxSmoothing: softmaxSmoothing, lengthPenalty: lengthPenalty,
+                eosPenalty: eosPenalty, maxLen: maxLen, language: language)]
+        }
+
+        // Per-segment encode (unpadded, so no encoder mask needed).
+        var encoderOutputs: [MLXArray] = []
+        encoderOutputs.reserveCapacity(segments.count)
+        for segment in segments {
+            var features = FireRedASR2Audio.extractFbank(segment)
+            if let cmvnMeans, let cmvnIstd {
+                features = FireRedASR2Audio.applyCMVN(features, means: cmvnMeans, istd: cmvnIstd)
+            }
+            let output = encoder(features.expandedDimensions(axis: 0))
+            eval(output)
+            encoderOutputs.append(output)
+        }
+
+        // Pad to a common frame count and build the cross-attention mask.
+        let dModel = encoderOutputs[0].shape[2]
+        let maxFrames = encoderOutputs.map { $0.shape[1] }.max() ?? 0
+        var padded = MLXArray.zeros([segments.count, maxFrames, dModel], type: Float.self)
+        var validMask = MLXArray.zeros([segments.count, maxFrames], type: Bool.self)
+        for (index, output) in encoderOutputs.enumerated() {
+            let frames = output.shape[1]
+            padded[index, 0..<frames, 0...] = output[0]
+            validMask[index, 0..<frames] = MLXArray(true)
+        }
+        eval(padded, validMask)
+
+        let results = decoder.beamSearchBatch(
+            encoderOutput: padded,
+            validMask: validMask,
+            beamSize: beamSize,
+            maxLens: segments.map { _ in maxLen },
+            softmaxSmoothing: softmaxSmoothing,
+            lengthPenalty: lengthPenalty,
+            eosPenalty: eosPenalty
+        )
+
+        return results.map { sequence, confidenceScores in
+            let trimmedSequence: [Int32]
+            if let eosIndex = sequence.firstIndex(where: { Int($0) == config.eosID }) {
+                trimmedSequence = Array(sequence[..<eosIndex])
+            } else {
+                trimmedSequence = sequence
+            }
+            let text = tokenizer?.decode(tokenIds: trimmedSequence.map(Int.init)) ?? ""
+            let confidence: Float
+            if trimmedSequence.isEmpty {
+                confidence = 0
+            } else {
+                let count = min(trimmedSequence.count, confidenceScores.count)
+                confidence = confidenceScores.prefix(count).reduce(0, +) / Float(max(count, 1))
+            }
+            let roundedConfidence = (confidence * 1000).rounded() / 1000
+            return STTOutput(
+                text: text,
+                segments: text.isEmpty ? nil : [[
+                    "text": text,
+                    "confidence": Double(roundedConfidence)
+                ]],
+                language: language,
+                generationTokens: trimmedSequence.count,
+                totalTokens: trimmedSequence.count,
+                totalTime: CFAbsoluteTimeGetCurrent() - startTime
+            )
+        }
+    }
+
     /// Warms up the inference paths (encoder + incremental decoder) so the
     /// first real transcription does not pay one-time Metal pipeline (PSO)
     /// compilation and first-eval costs. Runs `rounds` dummy generations on
@@ -1354,6 +1729,24 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         for _ in 0..<max(rounds, 1) {
             _ = generate(audio: dummy, beamSize: beamSize)
         }
+    }
+
+    /// Warms the batched-decode path (`generateBatch`): the padded-encoder
+    /// projection, cross-attention mask, and N-row decode kernels use shapes
+    /// the serial warmUp never touches, and their one-time Metal pipeline
+    /// (PSO) compilation is expensive (~30 s on Mac for a cold 10-segment
+    /// batch). GEMM kernel selection depends on the row count's alignment
+    /// class, so pass the same `segmentCount` you plan to batch with.
+    public func warmUpBatch(beamSize: Int = 3, segmentCount: Int = 4) {
+        var dummies: [MLXArray] = []
+        for index in 0..<max(segmentCount, 2) {
+            // Varying lengths exercise both the padding mask and the
+            // equal-length paths.
+            let samples = 16000 * (3 + index) / 4
+            dummies.append(MLXRandom.normal([samples]) * MLXArray(Float(0.01)))
+        }
+        eval(dummies)
+        _ = generateBatch(audio: dummies, beamSize: beamSize)
     }
 
     public func generateStream(

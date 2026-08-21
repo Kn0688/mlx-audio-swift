@@ -4193,6 +4193,59 @@ struct FireRedASR2Tests {
         #expect(zip(confidences, expectedConfidences).allSatisfy { abs($0 - $1) < 1e-5 })
     }
 
+    @Test func beamSearchBatchMatchesSerial() {
+        MLXRandom.seed(42)
+        let config = FireRedASR2Config(
+            odim: 32,
+            dModel: 16,
+            encoder: FireRedASR2EncoderConfig(
+                nLayers: 1, nHead: 4, dModel: 16, kernelSize: 15, peMaxlen: 128),
+            decoder: FireRedASR2DecoderConfig(
+                nLayers: 2, nHead: 4, dModel: 16, peMaxlen: 128)
+        )
+        let model = FireRedASR2Model(config)
+        eval(model)
+
+        // Two segments of different encoder lengths; the batched path must
+        // reproduce each segment's serial beam-search output exactly, with
+        // padded frames masked out of cross-attention.
+        let enc1 = MLXRandom.normal([1, 12, 16])
+        let enc2 = MLXRandom.normal([1, 7, 16])
+        eval(enc1, enc2)
+        let serial1 = model.decoder.beamSearch(encoderOutput: enc1, beamSize: 3)
+        let serial2 = model.decoder.beamSearch(encoderOutput: enc2, beamSize: 3)
+
+        var padded = MLXArray.zeros([2, 12, 16], type: Float.self)
+        padded[0, 0..., 0...] = enc1[0]
+        padded[1, 0..<7, 0...] = enc2[0]
+        var validMask = MLXArray.zeros([2, 12], type: Bool.self)
+        validMask[0, 0...] = MLXArray(true)
+        validMask[1, 0..<7] = MLXArray(true)
+        eval(padded, validMask)
+
+        let batched = model.decoder.beamSearchBatch(
+            encoderOutput: padded, validMask: validMask, beamSize: 3)
+        #expect(batched.count == 2)
+        // The batch keeps done segments' rows alive with EOS padding, so
+        // compare the generate()-level contract: tokens up to the first EOS.
+        func trimmed(_ sequence: [Int32]) -> [Int32] {
+            if let eosIndex = sequence.firstIndex(where: { Int($0) == config.eosID }) {
+                return Array(sequence[..<eosIndex])
+            }
+            return sequence
+        }
+        #expect(trimmed(batched[0].sequence) == trimmed(serial1.0))
+        #expect(trimmed(batched[1].sequence) == trimmed(serial2.0))
+
+        // Greedy rows must match too.
+        let greedy1 = model.decoder.beamSearch(encoderOutput: enc1, beamSize: 1)
+        let greedy2 = model.decoder.beamSearch(encoderOutput: enc2, beamSize: 1)
+        let batchedGreedy = model.decoder.beamSearchBatch(
+            encoderOutput: padded, validMask: validMask, beamSize: 1)
+        #expect(trimmed(batchedGreedy[0].sequence) == trimmed(greedy1.0))
+        #expect(trimmed(batchedGreedy[1].sequence) == trimmed(greedy2.0))
+    }
+
     @Test func warmUpRunsBothBeamPaths() {
         MLXRandom.seed(42)
         let config = FireRedASR2Config(
