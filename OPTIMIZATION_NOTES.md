@@ -1318,13 +1318,84 @@ Parakeet 预警过同一个坑:"注意按 slice 全局排序落盘,别再只按�
 
 ### 后续候选(本节新增,按预期收益排序)
 
-1. **cross-KV 按 beam 共享**:同一段的 beam 行共享一份 cross-KV,把
-   beam 维并进 Q 的 head 维(MLX SDPA 支持 GQA 式 Q 头数 > KV 头数)
-   → cross-KV 内存 ÷beam(batch4 从 1.0GB → 0.33GB)、该部分流量
-   ÷beam,直接降温提速;
+1. ~~cross-KV 按 beam 共享~~ **已完成(见本节末尾"增补")**;
 2. **KV buffer fp32 → fp16**:self/cross KV 流量再减半;
 3. **encoder 批量**:需 conformer padding mask(参考十一节 Parakeet
    的修法),Mac 上可再省 ~17.5s/10min,风险中。
+
+### 增补:cross-KV 按 beam 共享落地(同日)
+
+做法:cross-KV 不再按 beam tile(beamSearchBatch 里每段只留一份
+`[S,H,Tmax,dK]`),beam 维折进 SDPA 的**查询序列轴**
+(`[S*B,H,1,dK] → [S,H,B,dK]`,各 beam 作为独立 query position 共享
+同段 KV;`Tq*beamFold ≤ 8` 保持在 Metal SDPA vector kernel 范围内)。
+
+两个坑:
+1. 把 beam 折进 **head 轴**(标准 GQA `[S,H*B,1,dK]`,gqa_factor=beam)
+   数学等价(头映射 `i // beam` 已对 C++ 源码核实),但实测 batch8
+   10min 61.8s → 148.8s(**慢 2.4x**)——GQA vector kernel 在这个
+   shape 上远不如普通 batched vector kernel,弃用;
+2. 折进序列轴的 5-D 形式 `[S,H,1,B,dK]` 被 mlx-c 绑定的 rank-4 断言
+   拒绝(`fast.cpp:629`),必须 squeeze 成 rank-4 `[S,H,B,dK]`。
+
+结果(Mac,10min/42 段,beam3):batch8 62.6s(与 tile 版持平,
+Mac 本来就不缺带宽),**峰值 RSS 1.44GB**(tile 版光 cross-KV 理论
+~2GB);2min batch2 vs 串行 10/10 逐字一致,`beamSearchBatchMatchesSerial`
+等 17/17 单测全绿。真机收益预期:cross-attn 每步 KV 读流量 ÷3,
+缓解带宽瓶颈与热降频。
+
+### 增补2:decoder KV fp16(同日)
+
+做法:self-attn QKV 与 cross-attn Q/K/V 投影出口统一 `.asType(.float16)`
+(QKV 在融合张量上只 cast 一次,拆开再 cast 每层每步要多 2 次派发),
+KV buffer 按 fp16 分配;残差流、LayerNorm、logits 保持 fp32。
+**注意 SDPA 要求 q/k/v 同 dtype**——混合 dtype 会被 astype 成公共类型,
+等于每步把 KV 物化回 fp32,流量反而没省;mask dtype 也必须能 promote
+到输出类型(fp32 mask + fp16 qkv 直接 fatal,批量路径 crossMask 改
+fp16、负值用 -3e4 避免 fp16 溢出成 -inf)。
+
+结果(Mac):2min/10min 与 fp32 全部逐字一致(10/10、42/42);
+串行 10.6s → 9.5s,但 batch8 62.6s → 68.4s(**+10%,每层每步 2 次
+cast 派发在 dispatch-bound 的 Mac 上是净损**)。
+
+结果(真机 iPhone,3h48/1732 段,beam3+batch4):**RTF 0.132 →
+0.118(-10.6%),phys 峰值 2.4GB → 1.97GB,无 mem guard**——与 Mac
+相反,手机是带宽/功耗瓶颈,KV 读流量减半直接兑现为速度,cast 派发
+开销可忽略。质量:与 fp32 全文 69526 字仅 5 处差异(0.007%),且
+其中 4 处是 fp16 把 fp32 听错的 "n to n" 修正为 "end to end"。
+fp16 KV 保留。
+
+### 增补3:decoder 隐状态全程 fp16(同日)
+
+动机:增补2 留下每层每步 2 次 cast(QKV 出口 + cross-query 出口,
+32 次/步)。做法:decode 隐状态在 fp16 下贯穿 16 层——embedding+pe
+出口 cast 一次,层内零 cast(所有投影 matmul 随之跑 fp16,4bit
+权重直接反量化到 fp16),最终 layerNormOut+logits 前 cast 回 fp32
+保 beam 打分精度;cast 32 次/步 → 2 次/步。投影出口的 cast 改为
+条件式(`asFP16IfNeeded`,已是 fp16 则跳过),非量化权重时隐状态
+自动保持 fp32(MLX matmul 要求两侧同 dtype,`wQkv is
+QuantizedLinear` 判定)。
+
+结果(Mac,10min/42 段,beam3):串行 59.6s(fp32 串行 126.6s,
+**2.1x**),batch8 25.6s(fp16 KV 版 68.4s,**2.7x**;fp32 串行的
+**4.9x**);文本与 fp32 42/42 逐字一致,单测 17/17。
+
+结果(真机):**无收益**——beam3+batch4 3h48 RTF 0.126(与 fp16
+KV 版的 0.118 在降频噪声内持平,开局未降频段 0.76 vs 0.74 s/seg
+基本相同)。原因:decoder 是 4bit 量化,每步 matmul 的成本大头是
+读 4bit 权重,与激活 dtype 无关;fp16 只砍激活带宽,而 batch12 的
+激活本来就很小。Mac 的 2.7x 来自省派发 + fp16 GEMM,真机这两者都
+不是瓶颈。保留(真机无损、桌面收益大、已验证文本一致)。
+
+附 beam2 实验(真机,同音频):RTF 0.118 → 0.108(-8.5%),尾部
+降频明显缓和(每步计算量 -33%);但文本漂移 1.0%(244 处/700 字),
+抽样判断 beam3 明显更准的点多于 beam2(`bet→bad`、`aime→aimean`
+等),**默认维持 beam3**,beam2 仅作为可选速度档。beam 数对内存
+几乎无影响(cross-KV 已按段共享,self-KV 占比小),beam2 phys 峰值
+2.04GB 与 beam3 持平。
+
+真机 RTF 全链路(3h48,iPhone,beam3):串行 fp32 0.209 → batch2
+(tiled)0.165 → batch4+GQA 0.132 → +fp16 KV **0.118**(最终配置)。
 
 ### 验证
 

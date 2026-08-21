@@ -327,6 +327,15 @@ final class FireRedASR2PositionalEncoding {
     }
 }
 
+/// Cast to fp16 unless already fp16. The incremental decode loop keeps its
+/// hidden states in fp16 end to end (see `decodeOneStepBuffered`), so the
+/// cast is a no-op there and only fires for fp32 callers (cross-KV
+/// projection from the fp32 encoder output, the one-shot training-style
+/// forward, the opt-in compiled step).
+private func asFP16IfNeeded(_ x: MLXArray) -> MLXArray {
+    x.dtype == .float16 ? x : x.asType(.float16)
+}
+
 final class FireRedASR2DecoderMultiHeadAttention: Module {
     let nHead: Int
     let dK: Int
@@ -348,16 +357,19 @@ final class FireRedASR2DecoderMultiHeadAttention: Module {
         self._fc.wrappedValue = Linear(nHead * dK, dModel)
     }
 
+    // Cross-attention projections. fp16 outputs: keys/values are cached and
+    // re-read every decode step (halving that traffic), and SDPA requires
+    // query/key/value in one dtype.
     func projectQueries(_ q: MLXArray) -> MLXArray {
-        wQs(q).reshaped([q.shape[0], q.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
+        asFP16IfNeeded(wQs(q).reshaped([q.shape[0], q.shape[1], nHead, dK]).transposed(0, 2, 1, 3))
     }
 
     func projectKeys(_ k: MLXArray) -> MLXArray {
-        wKs(k).reshaped([k.shape[0], k.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
+        asFP16IfNeeded(wKs(k).reshaped([k.shape[0], k.shape[1], nHead, dK]).transposed(0, 2, 1, 3))
     }
 
     func projectValues(_ v: MLXArray) -> MLXArray {
-        wVs(v).reshaped([v.shape[0], v.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
+        asFP16IfNeeded(wVs(v).reshaped([v.shape[0], v.shape[1], nHead, dK]).transposed(0, 2, 1, 3))
     }
 
     /// Attention over pre-projected queries/keys/values in [B, nHead, T, dK]
@@ -365,12 +377,20 @@ final class FireRedASR2DecoderMultiHeadAttention: Module {
     /// `mask` is a boolean [B, Tk] valid-position mask; `additiveMask` is the
     /// precomputed additive equivalent ([B, 1, 1, Tk], 0 / -1e9) — pass it to
     /// skip rebuilding the additive mask on every call in a decode loop.
+    /// `beamFold` > 1 means the query batch dim is (segment x beam) in
+    /// segment-major order while keys/values/mask carry one copy per segment:
+    /// beams are folded into the query *sequence* axis (never the head axis —
+    /// a flattened head*beam axis would take SDPA's slow fallback, while
+    /// querySequenceLength = beam <= 8 dispatches to the fast vector kernel
+    /// with gqa_factor = nHead), so each segment's KV is read once per step
+    /// instead of once per beam.
     func attend(
         queries qProj: MLXArray,
         keys kProj: MLXArray,
         values vProj: MLXArray,
         mask: MLXArray? = nil,
-        additiveMask: MLXArray? = nil
+        additiveMask: MLXArray? = nil,
+        beamFold: Int = 1
     ) -> MLXArray {
         let batch = qProj.shape[0]
 
@@ -379,13 +399,41 @@ final class FireRedASR2DecoderMultiHeadAttention: Module {
             let negInf = MLXArray.full($0.shape, values: MLXArray(Float(-1e9)), dtype: qProj.dtype)
             return MLX.where($0, zero, negInf).expandedDimensions(axis: 1)
         }
-        let attended = MLXFast.scaledDotProductAttention(
-            queries: qProj,
-            keys: kProj,
-            values: vProj,
-            scale: scale,
-            mask: additive
-        )
+        var attended: MLXArray
+        if beamFold > 1 {
+            let segCount = batch / beamFold
+            let tq = qProj.shape[2]
+            // [S*B, H, Tq, dK] -> [S, B, H, Tq, dK] -> [S, H, B*Tq, dK]:
+            // beams become extra query *positions* (rank stays 4, plain
+            // gqa_factor=1 SDPA — Tq*beamFold <= 8 keeps the fast vector
+            // kernel), so each segment's KV is read once per step instead
+            // of once per beam.
+            let folded = qProj
+                .reshaped([segCount, beamFold, nHead, tq, dK])
+                .transposed(0, 2, 1, 3, 4)
+                .reshaped([segCount, nHead, beamFold * tq, dK])
+            let out = MLXFast.scaledDotProductAttention(
+                queries: folded,
+                keys: kProj,
+                values: vProj,
+                scale: scale,
+                mask: additive
+            )
+            // [S, H, B*Tq, dK] -> [S, H, B, Tq, dK] -> [S, B, H, Tq, dK]
+            // -> [S*B, H, Tq, dK]
+            attended = out
+                .reshaped([segCount, nHead, beamFold, tq, dK])
+                .transposed(0, 2, 1, 3, 4)
+                .reshaped(qProj.shape)
+        } else {
+            attended = MLXFast.scaledDotProductAttention(
+                queries: qProj,
+                keys: kProj,
+                values: vProj,
+                scale: scale,
+                mask: additive
+            )
+        }
         var output = attended
         output = output.transposed(0, 2, 1, 3).reshaped([batch, qProj.shape[2], nHead * dK])
         return fc(output)
@@ -443,11 +491,18 @@ final class FireRedASR2DecoderSelfAttention: Module {
     }
 
     /// Project x to queries/keys/values with one matmul; each returned as
-    /// [B, nHead, T, dK].
+    /// [B, nHead, T, dK]. Outputs are fp16: the K/V land in fp16 caches and
+    /// SDPA requires query/key/value to share a dtype (mixed dtypes get
+    /// astype'd to a common one, materializing an fp32 copy of the KV on
+    /// every step and defeating the fp16 cache's bandwidth savings). The
+    /// cast is applied to the fused tensor once — casting after the split
+    /// would cost three extra kernel dispatches per layer per step — and is
+    /// skipped entirely when the decode loop already runs fp16 (see
+    /// `decodeOneStepBuffered`).
     func projectQKV(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
         let batch = x.shape[0]
         let time = x.shape[1]
-        let fused = wQkv(x)
+        let fused = asFP16IfNeeded(wQkv(x))
         let dim = nHead * dK
         func splitHeads(_ y: MLXArray) -> MLXArray {
             y.reshaped([batch, time, nHead, dK]).transposed(0, 2, 1, 3)
@@ -514,8 +569,10 @@ struct FireRedASR2DecoderKVBufferCache {
     var length: Int
 
     init(batch: Int, nHead: Int, dK: Int, capacity: Int) {
-        self.keys = MLXArray.zeros([batch, nHead, capacity, dK], type: Float.self)
-        self.values = MLXArray.zeros([batch, nHead, capacity, dK], type: Float.self)
+        // fp16: the valid prefix is re-read in full on every decode step, so
+        // the cache dtype directly sets per-step attention read traffic.
+        self.keys = MLXArray.zeros([batch, nHead, capacity, dK], type: Float16.self)
+        self.values = MLXArray.zeros([batch, nHead, capacity, dK], type: Float16.self)
         self.length = 0
     }
 }
@@ -588,7 +645,8 @@ final class FireRedASR2DecoderLayer: Module {
         crossKeys: MLXArray,
         crossValues: MLXArray,
         bufferCache: inout FireRedASR2DecoderKVBufferCache,
-        crossMask: MLXArray? = nil
+        crossMask: MLXArray? = nil,
+        crossBeamFold: Int = 1
     ) -> MLXArray {
         let xNorm = selfAttnNorm(x)
         let (queries, newKeys, newValues) = selfAttn.projectQKV(xNorm)
@@ -625,7 +683,8 @@ final class FireRedASR2DecoderLayer: Module {
             queries: crossAttn.projectQueries(crossAttnNorm(y)),
             keys: crossKeys,
             values: crossValues,
-            additiveMask: crossMask
+            additiveMask: crossMask,
+            beamFold: crossBeamFold
         )
         y = y + mlp(mlpNorm(y))
 
@@ -767,15 +826,30 @@ final class FireRedASR2TransformerDecoder: Module {
     /// same math, but self-attention K/V are appended in place (slice
     /// assignment into preallocated buffers) instead of being concatenated
     /// and copied on every step.
+    ///
+    /// With quantized weights the hidden states run in fp16 end to end: cast
+    /// once at the embedding output, passed through all layers without
+    /// further casts (every projection matmul then also executes in fp16 —
+    /// half the activation bandwidth and fp16 ALU rates, with 4-bit weights
+    /// dequantizing directly to fp16), and cast back to fp32 for the final
+    /// layer norm + logits so log-softmax and beam scoring keep fp32
+    /// precision. Unquantized fp32 weights can't take fp16 inputs (MLX
+    /// matmul requires matching dtypes), so there the loop stays fp32 and
+    /// only the projections' outputs are cast.
     func decodeOneStepBuffered(
         _ token: MLXArray,
         crossKV: [(keys: MLXArray, values: MLXArray)],
         cache: inout [FireRedASR2DecoderKVBufferCache],
         offset: Int,
-        crossMask: MLXArray? = nil
+        crossMask: MLXArray? = nil,
+        crossBeamFold: Int = 1
     ) -> MLXArray {
+        // QuantizedLinear dequantizes into the input dtype, so fp16 inputs
+        // are only valid with quantized weights.
+        let fp16Hidden = layerStack.allSatisfy { $0.selfAttn.wQkv is QuantizedLinear }
         var hiddenStates = tgtWordEmb(token) * MLXArray(scale)
             + positionalEncoding(length: token.shape[1], offset: offset)
+        if fp16Hidden { hiddenStates = hiddenStates.asType(.float16) }
 
         for (index, layer) in layerStack.enumerated() {
             hiddenStates = layer.step(
@@ -783,10 +857,12 @@ final class FireRedASR2TransformerDecoder: Module {
                 crossKeys: crossKV[index].keys,
                 crossValues: crossKV[index].values,
                 bufferCache: &cache[index],
-                crossMask: crossMask
+                crossMask: crossMask,
+                crossBeamFold: crossBeamFold
             )
         }
 
+        if fp16Hidden { hiddenStates = hiddenStates.asType(.float32) }
         hiddenStates = layerNormOut(hiddenStates)
         return tgtWordPrj(hiddenStates[0..., (-1)..., 0...].squeezed(axis: 1))
     }
@@ -1208,27 +1284,22 @@ final class FireRedASR2TransformerDecoder: Module {
                 repeating: ([], []), count: segmentCount)
         }
 
-        // Cross-attention K/V: project the padded batch once, then tile the
-        // beam dimension in segment-major order (s0b0, s0b1, ..., s1b0, ...)
-        // via repeat along a new axis 1 (not axis 0 — that would produce
-        // s0..sN, s0..sN, ... which scrambles the (segment, beam) pairing).
-        func tileBeams(_ x: MLXArray) -> MLXArray {
-            guard beamCount > 1 else { return x }
-            let tiled = MLX.repeated(x.expandedDimensions(axis: 1), count: beamCount, axis: 1)
-            var flatShape = x.shape
-            flatShape[0] = batch
-            return tiled.reshaped(flatShape)
-        }
-        var crossKV = crossAttnKV(encoderOutput: encoderOutput)
-        crossKV = crossKV.map { (keys: tileBeams($0.keys), values: tileBeams($0.values)) }
+        // Cross-attention K/V stay one copy per segment ([S, H, Tmax, dK]):
+        // beams are folded into the query sequence axis at attention time
+        // (see attend's beamFold), so all beams of a segment share the same
+        // KV instead of tiled copies. Cross-KV memory and per-step read
+        // traffic drop by beamCount (batch4/beam3: ~1.0GB -> ~0.33GB).
+        let crossKV = crossAttnKV(encoderOutput: encoderOutput)
 
-        // Additive cross-attention mask, computed once: [B, 1, 1, Tmax].
+        // Additive cross-attention mask, computed once: [S, 1, 1, Tmax];
+        // broadcasts over the folded query (head x beam) dimension. fp16 to
+        // match the fp16 cross-KV — SDPA requires the mask dtype to promote
+        // to the attention output type.
         let crossMask: MLXArray? = {
-            let boolMask = tileBeams(validMask)  // [B, Tmax]
-            let zero = MLXArray.zeros(boolMask.shape, dtype: .float32)
+            let zero = MLXArray.zeros(validMask.shape, dtype: .float16)
             let negInf = MLXArray.full(
-                boolMask.shape, values: MLXArray(Float(-1e9)), dtype: .float32)
-            let additive = MLX.where(boolMask, zero, negInf)
+                validMask.shape, values: MLXArray(Float16(-3e4)), dtype: .float16)
+            let additive = MLX.where(validMask, zero, negInf)
                 .expandedDimensions(axis: 1)
                 .expandedDimensions(axis: 1)
             eval(additive)
@@ -1259,7 +1330,8 @@ final class FireRedASR2TransformerDecoder: Module {
                 crossKV: crossKV,
                 cache: &caches,
                 offset: step,
-                crossMask: crossMask
+                crossMask: crossMask,
+                crossBeamFold: beamCount
             )
 
             var stepScores = logSoftmax(logits / smoothingArray, axis: -1)
