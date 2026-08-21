@@ -108,7 +108,7 @@ final class Transcriber: ObservableObject {
 
     // MARK: - Model management
 
-    func ensureModel(_ kind: DemoModel, beamSize: Int) async throws {
+    func ensureModel(_ kind: DemoModel, beamSize: Int, batchSize: Int = 1) async throws {
         if loadedModel == kind, model != nil { return }
         unload()
 
@@ -166,6 +166,11 @@ final class Transcriber: ObservableObject {
         if let fr = loaded as? FireRedASR2Model {
             step("预热模型…")
             await Task.detached { fr.warmUp(beamSize: beamSize) }.value
+            if batchSize > 1 {
+                // The batched decode path uses shapes the serial warmup never
+                // touches; its cold Metal pipeline compile costs ~30 s.
+                await Task.detached { fr.warmUpBatch(beamSize: beamSize, segmentCount: batchSize) }.value
+            }
             log.log("warmup done")
         }
 
@@ -235,7 +240,7 @@ final class Transcriber: ObservableObject {
 
     // MARK: - Transcription
 
-    func transcribe(url: URL, kind: DemoModel, beamSize: Int) async {
+    func transcribe(url: URL, kind: DemoModel, beamSize: Int, batchSize: Int = 1) async {
         guard !isBusy else { return }
         isBusy = true
         defer {
@@ -245,7 +250,7 @@ final class Transcriber: ObservableObject {
         result = ""
         stats = ""
         progress = 0
-        log.log("transcribe start: \(url.lastPathComponent), model=\(kind.rawValue), beam=\(beamSize)")
+        log.log("transcribe start: \(url.lastPathComponent), model=\(kind.rawValue), beam=\(beamSize), batch=\(batchSize)")
         log.log("device: \(AppLogger.deviceInfo())")
 
         // Ask the system for extra time if the user locks the screen or
@@ -261,7 +266,7 @@ final class Transcriber: ObservableObject {
 
         do {
             await probeMLX()
-            try await ensureModel(kind, beamSize: beamSize)
+            try await ensureModel(kind, beamSize: beamSize, batchSize: batchSize)
             guard let model else { return }
             logMemory("after model load")
             progress = 0
@@ -356,33 +361,104 @@ final class Transcriber: ObservableObject {
                         format: "VAD slice %ds…: %d segments in %.2f s",
                         pos / sr, sliceSegments.count, CFAbsoluteTimeGetCurrent() - tVad
                     ))
-                    // Serial per-segment decode for both models. Batched
-                    // Parakeet decode (generateBatch with length-sorted
-                    // packing) was tried and reverted: -25% wall clock, but
+                    // Serial per-segment decode for Parakeet. (Batched
+                    // Parakeet decode — generateBatch with length-sorted
+                    // packing — was tried and reverted: -25% wall clock, but
                     // the library batch path pads rows without an encoder
-                    // mask, which eats tokens at segment tails (real-model
-                    // A/B: "begins in" → "begins", "How much fun?" → "").
-                    for (chunk, off) in sliceSegments {
-                        let segSecs = Double(pos) / Double(sr) + Double(off)
-                        step(String(
-                            format: "转写中 第 %d 段 (%@ / %@)",
-                            segmentCount + 1, formatHMS(segSecs), formatHMS(totalSecs)
-                        ))
-                        let (text, secs) = await decodeSegment(
-                            chunk, index: segmentCount, model: model, beamSize: beamSize
-                        )
-                        inferSecs += secs
-                        if !text.isEmpty { texts.append(text); appendTranscript(text) }
-                        segmentCount += 1
-                        // Memory curve check: with Memory.cacheLimit set,
-                        // cache should plateau; without it grows ~14 MB/segment.
-                        if segmentCount % 25 == 0 {
-                            logMemory("segment \(segmentCount)")
+                    // mask, which eats tokens at segment tails; real-model
+                    // A/B: "begins in" → "begins", "How much fun?" → "".)
+                    //
+                    // FireRed decodes in length-sorted batches instead: its
+                    // autoregressive decode is dispatch-bound (~350 tiny
+                    // kernels per token), so N segments per step cost about
+                    // the same as one. The conformer encoder stays
+                    // per-segment (no padding mask); cross-attention padding
+                    // is masked in the library's generateBatch.
+                    let fireRed = model as? FireRedASR2Model
+                    if let fireRed, batchSize > 1 {
+                        let indexed = sliceSegments.enumerated()
+                            .sorted { $0.element.0.shape[0] < $1.element.0.shape[0] }
+                        // Groups are decoded in length-sorted order, so texts
+                        // must be buffered per slice and flushed in original
+                        // chronological order — sorting within a group alone
+                        // leaves the transcript grouped by length rank.
+                        var sliceTexts = [String](repeating: "", count: sliceSegments.count)
+                        var groupStart = 0
+                        while groupStart < indexed.count {
+                            let groupEnd = min(groupStart + batchSize, indexed.count)
+                            let group = indexed[groupStart..<groupEnd]
+                            // Memory guard: a batch of N 20s segments holds
+                            // ~N x 330 MB of KV cache; fall back to serial if
+                            // the footprint is already high.
+                            var effectiveBatch = group.count
+                            if Self.physFootprintMB() > 3000, group.count > 1 {
+                                effectiveBatch = 1
+                                log.log("mem guard: phys > 3000MB, batch->serial")
+                            }
+                            let tBatch = CFAbsoluteTimeGetCurrent()
+                            let outputs: [STTOutput]
+                            if effectiveBatch > 1 {
+                                outputs = await Task.detached {
+                                    fireRed.generateBatch(
+                                        audio: group.map(\.element.0), beamSize: beamSize)
+                                }.value
+                            } else {
+                                let single = await Task.detached {
+                                    fireRed.generate(audio: group.first!.element.0, beamSize: beamSize)
+                                }.value
+                                outputs = [single]
+                            }
+                            let batchSecs = CFAbsoluteTimeGetCurrent() - tBatch
+                            inferSecs += batchSecs
+                            // Buffer by original segment index; flushed in
+                            // chronological order after the slice's groups
+                            // are all decoded.
+                            for (segmentEntry, output) in zip(group, outputs) {
+                                sliceTexts[segmentEntry.offset] = output.text
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                            segmentCount += group.count
+                            log.log(String(
+                                format: "batch@%d: %d segs in %.2f s, %d chars",
+                                segmentCount - group.count, group.count, batchSecs,
+                                outputs.reduce(0) { $0 + $1.text.count }
+                            ))
+                            if segmentCount % 25 < batchSize {
+                                logMemory("segment \(segmentCount)")
+                            }
+                            let lastEnd = group.map { Double($0.element.1) + Double($0.element.0.shape[0]) / Double(sr) }.max() ?? 0
+                            progress = min((Double(pos) / Double(sr) + lastEnd) / totalSecs, 1)
+                            groupStart = groupEnd
                         }
-                        progress = min((segSecs + Double(chunk.shape[0]) / Double(sr)) / totalSecs, 1)
-                        // No result UI publish mid-run — re-laying out a
-                        // growing Text made each segment progressively slower.
-                        // The transcript file above is the live record.
+                        // Flush the slice's buffered texts in chronological
+                        // order (batch groups ran in length-sorted order).
+                        for text in sliceTexts where !text.isEmpty {
+                            texts.append(text)
+                            appendTranscript(text)
+                        }
+                    } else {
+                        for (chunk, off) in sliceSegments {
+                            let segSecs = Double(pos) / Double(sr) + Double(off)
+                            step(String(
+                                format: "转写中 第 %d 段 (%@ / %@)",
+                                segmentCount + 1, formatHMS(segSecs), formatHMS(totalSecs)
+                            ))
+                            let (text, secs) = await decodeSegment(
+                                chunk, index: segmentCount, model: model, beamSize: beamSize
+                            )
+                            inferSecs += secs
+                            if !text.isEmpty { texts.append(text); appendTranscript(text) }
+                            segmentCount += 1
+                            // Memory curve check: with Memory.cacheLimit set,
+                            // cache should plateau; without it grows ~14 MB/segment.
+                            if segmentCount % 25 == 0 {
+                                logMemory("segment \(segmentCount)")
+                            }
+                            progress = min((segSecs + Double(chunk.shape[0]) / Double(sr)) / totalSecs, 1)
+                            // No result UI publish mid-run — re-laying out a
+                            // growing Text made each segment progressively slower.
+                            // The transcript file above is the live record.
+                        }
                     }
                     pos = end
                     progress = Double(end) / Double(pcm.samples)

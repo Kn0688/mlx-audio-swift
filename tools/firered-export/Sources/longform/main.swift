@@ -30,10 +30,14 @@ let wavPath = args[2]
 let outPrefix = args[3]
 var beamSize = 3
 var maxChunkS: Float = 20
+var batchSize = 1
 var i = 4
 while i < args.count {
     if args[i] == "--beam", i + 1 < args.count, let n = Int(args[i + 1]) {
         beamSize = n
+        i += 2
+    } else if args[i] == "--batch", i + 1 < args.count, let n = Int(args[i + 1]) {
+        batchSize = n
         i += 2
     } else if args[i] == "--max-chunk", i + 1 < args.count, let s = Float(args[i + 1]) {
         maxChunkS = s
@@ -45,14 +49,14 @@ while i < args.count {
 
 do {
     try await run(modelArg: modelArg, wavPath: wavPath, outPrefix: outPrefix,
-                  beamSize: beamSize, maxChunkS: maxChunkS)
+                  beamSize: beamSize, maxChunkS: maxChunkS, batchSize: batchSize)
 } catch {
     err("FATAL: \(error)")
     exit(1)
 }
 
 func run(modelArg: String, wavPath: String, outPrefix: String,
-         beamSize: Int, maxChunkS: Float) async throws {
+         beamSize: Int, maxChunkS: Float, batchSize: Int) async throws {
     let fm = FileManager.default
 
     var isDir: ObjCBool = false
@@ -119,33 +123,62 @@ func run(modelArg: String, wavPath: String, outPrefix: String,
     var emptyCount = 0
 
     let genParams = STTGenerateParameters()
-    for (idx, (chunk, offset)) in segments.enumerated() {
-        let chunkSecs = Double(chunk.shape[0]) / Double(sr)
-        let start = CFAbsoluteTimeGetCurrent()
-        let output: STTOutput
-        if let frModel = model as? FireRedASR2Model {
-            output = frModel.generate(audio: chunk, beamSize: beamSize)
-        } else {
-            output = model.generate(audio: chunk, generationParameters: genParams)
+    if batchSize > 1, let frModel = model as? FireRedASR2Model {
+        // Demo-style packing: length-sorted groups, generateBatch, un-sort.
+        let indexed = segments.enumerated()
+            .sorted { $0.element.0.shape[0] < $1.element.0.shape[0] }
+        var outputsByIndex: [Int: STTOutput] = [:]
+        var groupStart = 0
+        while groupStart < indexed.count {
+            let groupEnd = min(groupStart + batchSize, indexed.count)
+            let group = indexed[groupStart..<groupEnd]
+            let start = CFAbsoluteTimeGetCurrent()
+            let outs = frModel.generateBatch(audio: group.map(\.element.0), beamSize: beamSize)
+            totalInfer += CFAbsoluteTimeGetCurrent() - start
+            for (entry, out) in zip(group, outs) { outputsByIndex[entry.offset] = out }
+            groupStart = groupEnd
         }
-        let secs = CFAbsoluteTimeGetCurrent() - start
-        totalInfer += secs
-        let text = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty { emptyCount += 1 }
-        let record: [String: Any] = [
-            "index": idx,
-            "offset": Double(offset),
-            "duration": chunkSecs,
-            "seconds": secs,
-            "rtf": chunkSecs > 0 ? secs / chunkSecs : 0,
-            "text": output.text,
-        ]
-        jsonl.write(try JSONSerialization.data(withJSONObject: record))
-        jsonl.write("\n".data(using: .utf8)!)
-        texts.append(output.text)
-        if (idx + 1) % 50 == 0 || idx + 1 == segments.count {
-            err(String(format: "[%d/%d] offset %.0f s, cum infer %.0f s, empty %d",
-                       idx + 1, segments.count, offset, totalInfer, emptyCount))
+        for (idx, (chunk, offset)) in segments.enumerated() {
+            guard let output = outputsByIndex[idx] else { continue }
+            let record: [String: Any] = [
+                "index": idx,
+                "offset": Double(offset),
+                "duration": Double(chunk.shape[0]) / Double(sr),
+                "text": output.text,
+            ]
+            jsonl.write(try JSONSerialization.data(withJSONObject: record))
+            jsonl.write("\n".data(using: .utf8)!)
+            texts.append(output.text)
+        }
+    } else {
+        for (idx, (chunk, offset)) in segments.enumerated() {
+            let chunkSecs = Double(chunk.shape[0]) / Double(sr)
+            let start = CFAbsoluteTimeGetCurrent()
+            let output: STTOutput
+            if let frModel = model as? FireRedASR2Model {
+                output = frModel.generate(audio: chunk, beamSize: beamSize)
+            } else {
+                output = model.generate(audio: chunk, generationParameters: genParams)
+            }
+            let secs = CFAbsoluteTimeGetCurrent() - start
+            totalInfer += secs
+            let text = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { emptyCount += 1 }
+            let record: [String: Any] = [
+                "index": idx,
+                "offset": Double(offset),
+                "duration": chunkSecs,
+                "seconds": secs,
+                "rtf": chunkSecs > 0 ? secs / chunkSecs : 0,
+                "text": output.text,
+            ]
+            jsonl.write(try JSONSerialization.data(withJSONObject: record))
+            jsonl.write("\n".data(using: .utf8)!)
+            texts.append(output.text)
+            if (idx + 1) % 50 == 0 || idx + 1 == segments.count {
+                err(String(format: "[%d/%d] offset %.0f s, cum infer %.0f s, empty %d",
+                           idx + 1, segments.count, offset, totalInfer, emptyCount))
+            }
         }
     }
     jsonl.closeFile()

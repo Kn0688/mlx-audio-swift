@@ -1221,3 +1221,116 @@ print 定位要写 stderr(stdout 重定向到管道时是块缓冲,崩溃会丢�
 
 `SileroVADModelTests` 10/10 连续三轮全绿(改前该套件因崩溃无法完整
 跑完);demo iOS 构建通过;真机回归待跑。
+
+---
+
+## 十七、FireRedASR2 段间批量 decode:iPhone RTF 0.209 → 0.165(2026-08-21)
+
+### 背景
+
+FireRedASR2 的 decode 是 dispatch-bound:每 token ~350 个小 kernel(见
+第六节候选 3 的分解),iPhone 串行跑 3h48 中文 RTF 0.209,且中段热降频
+明显(1.23s → 2.12s/段)。十五节 Parakeet 已验证段间批量有效
+(decode -34%);FireRed 是自回归 beam search,单步成本几乎不随行数
+涨,理论上比 Parakeet 更适合批量。
+
+### A. decoder self-attn QKV 融合
+
+`w_qs`/`w_ks`/`w_vs` 三个独立 4bit Linear 在加载时(sanitize 阶段)合并
+成单个 `w_qkv`,每步每层少 2 次 GEMM 派发。仓库权重格式不变,纯加载时
+变换。新增 `FireRedASR2DecoderSelfAttention` 承载融合路径。
+
+### B. 批量 beam search(库级)
+
+1. **cross-attn additive mask 管道**:
+   `FireRedASR2DecoderMultiHeadAttention.attend` 增加 `additiveMask:`
+   参数(与原 mask 二选一),`decodeOneStepBuffered` / `DecoderLayer.step`
+   一路透传。
+2. **`beamSearchBatch`**:行 = 段 × beam,段主序(s0b0, s0b1, …)。
+   - cross KV 用 `repeated(axis:1)` 展开 beam 维——**axis:0 会产生
+     s0…sN, s0…sN 的交错序,和段主序的行对不上**,这是一个专门注释
+     钉住的坑;
+   - 加性 cross mask `[B,1,1,Tmax]` 只预算一次,贯穿整个 decode;
+   - 每段独立 cap(`min(T, T*4/100*8+8)`),到顶的段冻结、后续步只补
+     EOS(因此原始 sequence 尾部可能带多余 EOS,由 generate 层统一
+     trim——这是批量路径的约定,测试按 trim 后比较);
+   - self-KV 复用第八节的预分配 buffer,批量只是行数变大。
+3. **`generateBatch`**:encoder 仍逐段(conformer 无 padding mask,
+   不动),encoder 输出 padding 到等长 + `validMask`,进
+   `beamSearchBatch`;输出按输入顺序返回。
+4. **`warmUpBatch`**:批量路径的 shape 串行 warmup 摸不到,冷启动首批
+   要 ~30s Metal PSO 编译,必须预热;GEMM kernel 按行数对齐类选择,
+   所以预热要用真实 batchSize。
+
+### demo 侧(MLXSTTDemo)
+
+- FireRed 选中时出现「批量大小」步进器(1-16,默认 4);
+- 段按长度升序排序装箱(padding 浪费最小),整批结果**缓冲到 slice
+  级数组、全 slice 解码完按时间序统一落盘**(见下面的坑);
+- mem guard:phys > 3000MB 时该组退回串行;
+- 每 25 段日志带 thermal 状态。
+
+### 结果
+
+Mac(10min,42 段,beam3,真实模型):
+
+| batch | 耗时 | 加速 | 与串行逐字一致 |
+|---|---|---|---|
+| 1(串行) | 126.6 s | 1x | — |
+| 4 | 88.2 s | 1.4x | 42/42 |
+| **8** | **61.8 s** | **2.0x(甜点)** | 42/42 |
+| 16 | 71.6 s | 1.8x(变差) | 42/42 |
+
+每步成本:B=3 → 26ms,B=30 → 40ms(+mask 45ms)。batch16 变差的两个
+原因:每步随行数涨价 ~1.5x;批内步数由最慢段决定,批越大尾部浪费越多。
+批量后耗时构成:decode ~44s + encoder ~17.5s(encoder 成为下一个杠杆,
+但需要 conformer padding mask,未动)。
+
+iPhone(3h48,1732 段,beam3,batch2):RTF 0.209 → **0.165**(1.27x)。
+thermal 第 51 段(~1 分钟)就进 fair,之后 serious 为主,后半程每批
+慢 ~50%——热降频吃掉了部分批量收益。内存:active 稳定 1187MB,phys
+峰值 2.4GB,全程无 mem guard 触发。
+
+内存预估(fp32 KV,最坏 N × 20s 段):cross-KV 每行 82MB × N×3 行是
+主项——batch2 实测 phys 峰值 2.4GB,batch4 预估 2.9~3.2GB(jetsam
+边缘,mem guard 兜底)。
+
+### 坑:demo 组间未回排,transcript 按长度乱序
+
+第一版 demo 只在**每个 batch 组内**按原始序号回排,组间仍是长度序
+→ 2min transcript 开场白跑到文中,整篇按段长排名排列。Mac 上库级
+parity 测试(generateBatch 自然序 vs 串行 42/42 逐字一致)抓不住它
+——bug 在 demo 的装箱/回写包装层,库返回的顺序本来就是对的。修复:
+slice 级缓冲,全 slice 解码完按时间序统一落盘(十一节第 2 条曾给
+Parakeet 预警过同一个坑:"注意按 slice 全局排序落盘,别再只按批内
+恢复"——FireRed 侧还是踩了一次,教训坐实)。
+
+**教训:包装层的顺序/映射逻辑必须端到端验证,库级 parity 必要不充分。**
+
+### 能耗/热结构(手机收益打折的原因 + 下一步方向)
+
+发热 = 能耗,大头是 **DRAM 搬运**而非乘加。decoder 每 token 步要搬:
+权重重读 ~210MB(4bit 解压)+ cross-KV 重读 ~246MB/段(beam3 tiling
+存三份读三份)+ self-KV ~83MB → 单段 decode 总流量 ~90GB;iPhone 带宽
+~100GB/s,纯搬运就 ~1s/段,与实测单段耗时吻合——**decode 是纯带宽
+瓶颈**。批量摊薄了权重流量(每步一次摊 N 段)但摊不掉 cross-KV(每行
+各读各的),这是批量收益在手机上进一步被压缩的原因之一。
+
+### 后续候选(本节新增,按预期收益排序)
+
+1. **cross-KV 按 beam 共享**:同一段的 beam 行共享一份 cross-KV,把
+   beam 维并进 Q 的 head 维(MLX SDPA 支持 GQA 式 Q 头数 > KV 头数)
+   → cross-KV 内存 ÷beam(batch4 从 1.0GB → 0.33GB)、该部分流量
+   ÷beam,直接降温提速;
+2. **KV buffer fp32 → fp16**:self/cross KV 流量再减半;
+3. **encoder 批量**:需 conformer padding mask(参考十一节 Parakeet
+   的修法),Mac 上可再省 ~17.5s/10min,风险中。
+
+### 验证
+
+- `FireRedASR2Tests` 17/17(新增 `beamSearchBatchMatchesSerial`:
+  合成模型批量 vs 串行逐 token,trim EOS 后比较);
+- Mac 2min / 10min 真实模型:batch2/4/8 与串行逐字一致;
+- demo iOS BUILD SUCCEEDED;真机 2min 顺序正确,3h48 全量对齐 ONNX
+  参考(归一化长度 101.6%,19 点抽样 15 个严格单调对齐,其余 4 个
+  为解码措辞差异)。

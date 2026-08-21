@@ -8,6 +8,7 @@ struct ContentView: View {
 
     @State private var selectedModel: DemoModel = .fireRed
     @State private var beamSize = 3
+    @State private var batchSize = 4
     @State private var audioURL: URL?
     @State private var showImporter = false
     @State private var showPermissionAlert = false
@@ -27,6 +28,8 @@ struct ContentView: View {
 
                 if selectedModel == .fireRed {
                     Stepper("Beam size: \(beamSize)", value: $beamSize, in: 1 ... 5)
+                    // 1 = 逐段串行; >1 = 批量 decode(FireRed 专有,其余模型忽略)
+                    Stepper("批量大小: \(batchSize)", value: $batchSize, in: 1 ... 16)
                 }
 
                 // MARK: Audio source
@@ -216,7 +219,8 @@ struct ContentView: View {
         guard let audioURL else { return }
         AppLogger.shared.log("tap 开始转写: \(audioURL.lastPathComponent), model=\(selectedModel.rawValue)")
         Task {
-            await transcriber.transcribe(url: audioURL, kind: selectedModel, beamSize: beamSize)
+            await transcriber.transcribe(
+                url: audioURL, kind: selectedModel, beamSize: beamSize, batchSize: batchSize)
         }
     }
 
@@ -248,7 +252,7 @@ struct ContentView: View {
         let stamp = formatter.string(from: Date())
         var content = transcriber.result
         if !transcriber.stats.isEmpty {
-            content += "\n\n---\n\(selectedModel.title) | beam \(selectedModel == .fireRed ? beamSize : 0) | \(transcriber.stats)\n"
+            content += "\n\n---\n\(selectedModel.title) | beam \(selectedModel == .fireRed ? beamSize : 0) | batch \(selectedModel == .fireRed ? batchSize : 1) | \(transcriber.stats)\n"
         }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("transcript_\(stamp).txt")
