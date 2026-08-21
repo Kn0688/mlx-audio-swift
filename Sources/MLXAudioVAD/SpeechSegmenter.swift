@@ -36,9 +36,9 @@ private struct SpeechRun {
 private let BLOCKS_PER_256MS = 8
 
 private func detectSpeechRuns(
-    audio: MLXArray,
+    probs probsMx: MLXArray,
+    audioLen: Int,
     sampleRate: Int,
-    vadModel: SileroVAD,
     config: SpeechSegmentConfig
 ) throws -> [SpeechRun] {
     // One Silero probability spans `chunkSamples` audio samples (512 @ 16 kHz,
@@ -48,8 +48,14 @@ private func detectSpeechRuns(
     let blockSamples = chunkSamples * BLOCKS_PER_256MS
     let blockDurS = Float(blockSamples) / Float(sampleRate)
 
-    let probsMx = try vadModel.predictProba(audio, sampleRate: sampleRate)
-    let probs32 = probsMx.asArray(Float.self)   // asArray forces evaluation of the lazy graph
+    // Surface any MLX evaluation error as a Swift throw BEFORE touching the
+    // array's data: after an eval error the buffer can be null, and reading
+    // it via asArray would segfault (seen on iOS with a CPU-stream forward).
+    let probs32 = try withError { error in
+        eval(probsMx) // synchronous eval surfaces errors deferred from async submission
+        try error.check()
+        return probsMx.asArray(Float.self)   // asArray forces evaluation of the lazy graph
+    }
     let n = (probs32.count / BLOCKS_PER_256MS) * BLOCKS_PER_256MS
     if n == 0 { return [] }
 
@@ -68,7 +74,7 @@ private func detectSpeechRuns(
     let minSpeechBlocks = max(1, Int((Float(config.minSpeechMs) / 1000 / blockDurS).rounded(.up)))
     let minSilenceBlocks = max(1, Int((Float(config.minSilenceMs) / 1000 / blockDurS).rounded(.up)))
 
-    let actualLen = audio.shape[0]
+    let actualLen = audioLen
     var runs: [SpeechRun] = []
     var inSpeech = false
     var segStart = 0
@@ -154,20 +160,38 @@ private func mergeRuns(
     return merged.map { SpeechRun(startSample: $0.0, endSample: $0.1) }
 }
 
-/// Split an audio buffer into speech segments with a Silero VAD, returning each segment
-/// paired with its start offset (seconds). Silence is dropped; adjacent runs within
-/// `mergeGapS` are merged and long runs are split at `maxChunkS`. If no speech is found
-/// the whole buffer is returned as a single segment. Model-agnostic — reuse across STT
-/// models instead of per-model VAD wrappers.
-public func segmentSpeech(
+/// Phase A of VAD segmentation: build the probability graph and submit it for
+/// asynchronous evaluation, returning the lazy probabilities.
+///
+/// Pair with `collectSpeechSegments`. The split exists because every MLX
+/// blocking read holds a process-wide lock while waiting: if the caller
+/// submits the graph, goes off to do other work (e.g. ASR-decoding the
+/// previous slice), and only then collects, the wait finds execution already
+/// finished and the lock is never held long enough to stall that other work.
+public func submitSpeechSlice(
     audio: MLXArray,
     sampleRate: Int,
-    vadModel: SileroVAD,
+    vadModel: SileroVAD
+) throws -> MLXArray {
+    let audio1D = audio.ndim > 1 ? audio.mean(axis: -1) : audio
+    let probs = try vadModel.predictProba(audio1D, sampleRate: sampleRate)
+    asyncEval(probs)
+    return probs
+}
+
+/// Phase B of VAD segmentation: materialize probabilities submitted via
+/// `submitSpeechSlice` and extract the speech segments (see `segmentSpeech`
+/// for the segmentation semantics). Blocks until evaluation finishes — call
+/// it after the submit-side work has had time to complete.
+public func collectSpeechSegments(
+    probs: MLXArray,
+    audio: MLXArray,
+    sampleRate: Int,
     config: SpeechSegmentConfig = SpeechSegmentConfig()
 ) throws -> [(MLXArray, Float)] {
     let audio1D = audio.ndim > 1 ? audio.mean(axis: -1) : audio
     let raw = try detectSpeechRuns(
-        audio: audio1D, sampleRate: sampleRate, vadModel: vadModel, config: config
+        probs: probs, audioLen: audio1D.shape[0], sampleRate: sampleRate, config: config
     )
     let runs = mergeRuns(
         raw, sampleRate: sampleRate, mergeGapS: config.mergeGapS, maxChunkS: config.maxChunkS
@@ -180,4 +204,19 @@ public func segmentSpeech(
         let offsetS = Float(run.startSample) / Float(sampleRate)
         return (chunk, offsetS)
     }
+}
+
+/// Split an audio buffer into speech segments with a Silero VAD, returning each segment
+/// paired with its start offset (seconds). Silence is dropped; adjacent runs within
+/// `mergeGapS` are merged and long runs are split at `maxChunkS`. If no speech is found
+/// the whole buffer is returned as a single segment. Model-agnostic — reuse across STT
+/// models instead of per-model VAD wrappers.
+public func segmentSpeech(
+    audio: MLXArray,
+    sampleRate: Int,
+    vadModel: SileroVAD,
+    config: SpeechSegmentConfig = SpeechSegmentConfig()
+) throws -> [(MLXArray, Float)] {
+    let probs = try submitSpeechSlice(audio: audio, sampleRate: sampleRate, vadModel: vadModel)
+    return try collectSpeechSegments(probs: probs, audio: audio, sampleRate: sampleRate, config: config)
 }

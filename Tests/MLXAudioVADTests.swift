@@ -1035,6 +1035,53 @@ struct SileroVADModelTests {
         }
     }
 
+    /// The batched predictProba path (windowBatch > 1) must produce the same
+    /// probabilities as the sequential one: the conv stack is window-local and
+    /// the LSTM consumes the windows as a time sequence in the same order.
+    /// Random weights are fine — both paths share them.
+    @Test func predictProbaBatchedMatchesSequential() throws {
+        let model = SileroVAD(SileroVADConfig())
+        eval(model)
+        // 10 s of synthetic audio; deliberately not a multiple of the
+        // 512-sample window so padding is exercised, and a windowBatch that
+        // does not divide the window count so a partial batch is exercised.
+        let n = 16000 * 10 + 123
+        let t = MLXArray(0 ..< n).asType(Float.self) / 16000
+        let audio = sin(t * 2 * Float.pi * 220) * 0.1
+
+        let seq = try model.predictProba(audio, sampleRate: 16000, windowBatch: 1)
+        let batched = try model.predictProba(audio, sampleRate: 16000, windowBatch: 1024)
+        let oddBatch = try model.predictProba(audio, sampleRate: 16000, windowBatch: 7)
+        eval(seq, batched, oddBatch)
+
+        #expect(seq.shape == batched.shape)
+        #expect(seq.shape == oddBatch.shape)
+        #expect(max(abs(seq - batched)).item(Float.self) < 1e-5)
+        #expect(max(abs(seq - oddBatch)).item(Float.self) < 1e-5)
+    }
+
+    /// The two-phase segmentation API (submitSpeechSlice +
+    /// collectSpeechSegments) must return exactly what the one-shot
+    /// segmentSpeech returns — the split exists so callers can overlap the
+    /// asynchronous VAD evaluation with other work.
+    @Test func submitCollectMatchesOneShot() throws {
+        let model = SileroVAD(SileroVADConfig())
+        eval(model)
+        let n = 16000 * 3 + 123
+        let t = MLXArray(0 ..< n).asType(Float.self) / 16000
+        let audio = sin(t * 2 * Float.pi * 220) * 0.1
+
+        let oneShot = try segmentSpeech(audio: audio, sampleRate: 16000, vadModel: model)
+        let probs = try submitSpeechSlice(audio: audio, sampleRate: 16000, vadModel: model)
+        let twoPhase = try collectSpeechSegments(probs: probs, audio: audio, sampleRate: 16000)
+
+        #expect(oneShot.count == twoPhase.count)
+        for (a, b) in zip(oneShot, twoPhase) {
+            #expect(a.1 == b.1)
+            #expect(a.0.shape == b.0.shape)
+        }
+    }
+
     @Test func probsToTimestampsAllSpeech() {
         let probs = MLXArray((0 ..< 100).map { _ in Float(0.9) })
         let ts = SileroVAD.probsToTimestamps(

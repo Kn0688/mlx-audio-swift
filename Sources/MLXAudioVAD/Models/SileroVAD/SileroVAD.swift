@@ -47,8 +47,39 @@ public enum SileroVADError: Error, LocalizedError {
     }
 }
 
-private func reflectPadRight(_ x: MLXArray, pad: Int) -> MLXArray {
-    if pad <= 0 { return x }
+/// Process-wide cache of compiled batched VAD steps, keyed by
+/// `(ObjectIdentifier(branch), batch, windowCount)`. The branch is strongly
+/// captured by the cached closure, so its address — and thus the cache key —
+/// stays valid for the life of the entry.
+///
+/// A compiled step is traced once and replayed from the compile cache
+/// afterwards, so steady-state batches skip graph construction entirely and
+/// run as a few fused kernels. The cache deliberately lives for the whole
+/// process: releasing a compiled function (`mlx_detail_compile_erase`) can
+/// trip an MLX array refcount trap on a scheduler worker thread when it races
+/// with graph teardown (observed as SIGILL in `ArrayDesc::~ArrayDesc`).
+/// Entries pin their model's weights — acceptable here because VAD instances
+/// are long-lived singletons in practice.
+private final class CompiledStepCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var steps: [Int: (MLXArray, MLXArray) -> (MLXArray, MLXArray)] = [:]
+
+    func step(
+        for branch: SileroVADBranch, batch: Int, windowCount: Int
+    ) -> (MLXArray, MLXArray) -> (MLXArray, MLXArray) {
+        let key = ObjectIdentifier(branch).hashValue &* 31 &+ ((batch << 20) | windowCount)
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = steps[key] { return cached }
+        let compiled = compile { (windows: MLXArray, state: MLXArray) in
+            branch(windows: windows, batch: batch, windowCount: windowCount, state: state)
+        }
+        steps[key] = compiled
+        return compiled
+    }
+}
+
+private func reflectPadRight(_ x: MLXArray, pad: Int) -> MLXArray {    if pad <= 0 { return x }
     let n = x.dim(-1)
     precondition(n > pad, "reflect pad needs more than \(pad) samples (got \(n))")
     let indices = MLXArray(Array(stride(from: Int32(n - 2), to: Int32(n - pad - 2), by: -1)))
@@ -108,20 +139,67 @@ private final class SileroVADBranch: Module {
         let imag = x[.ellipsis, config.cutoff ..< (config.cutoff * 2)]
         x = sqrt(real * real + imag * imag)
 
-        x = MLXNN.relu(conv1(x))
-        x = MLXNN.relu(conv2(x))
-        x = MLXNN.relu(conv3(x))
-        x = MLXNN.relu(conv4(x))
+        // NB: plain maximum(x, 0), not MLXNN.relu — MLXNN.relu is wrapped in
+        // compile(), and iOS builds of MLX have no CPU compiler backend
+        // ("[Compiled::eval_cpu] CPU compilation not supported"), which broke
+        // CPU-stream VAD on device.
+        x = maximum(conv1(x), 0)
+        x = maximum(conv2(x), 0)
+        x = maximum(conv3(x), 0)
+        x = maximum(conv4(x), 0)
 
         let (hSeq, cSeq) = lstm(x, hidden: hidden, cell: cell)
         let lastH = hSeq[0..., -1, 0...]
         let lastC = cSeq[0..., -1, 0...]
         let newState = stacked([lastH, lastC], axis: 0)
 
-        var out = MLXNN.relu(hSeq)
+        var out = maximum(hSeq, 0)
         out = sigmoid(finalConv(out))
         let prob = mean(out.squeezed(axis: -1), axis: 1, keepDims: true)
         return (prob, newState)
+    }
+
+    /// Batched multi-window forward used by `predictProba`.
+    ///
+    /// The conv stack reduces each window to a single frame, so W windows can
+    /// be reshaped into one LSTM sequence of length W — windows are strictly
+    /// ordered, which is exactly the recurrence the sequential path computes.
+    /// This turns W separate graph builds/dispatches into one.
+    ///
+    /// - Parameters:
+    ///   - windows: stacked windows of shape `(N*W, contextSize + chunkSize)`
+    ///   - batch: leading batch size N of the audio the windows came from
+    ///   - windowCount: number of windows W
+    /// - Returns: per-window probabilities `(N, W)` and the new LSTM state.
+    func callAsFunction(
+        windows: MLXArray, batch: Int, windowCount: Int, state: MLXArray?
+    ) -> (MLXArray, MLXArray) {
+        var x = windows
+        x = reflectPadRight(x, pad: config.pad)
+        x = stftConv(x[.ellipsis, .newAxis])
+        let real = x[.ellipsis, 0 ..< config.cutoff]
+        let imag = x[.ellipsis, config.cutoff ..< (config.cutoff * 2)]
+        x = sqrt(real * real + imag * imag)
+
+        x = maximum(conv1(x), 0)
+        x = maximum(conv2(x), 0)
+        x = maximum(conv3(x), 0)
+        x = maximum(conv4(x), 0)  // (N*W, 1, 128)
+
+        // Window i of batch element n sits at row n*W+i, so this reshape puts
+        // windows in time order on the sequence axis. The feature width is
+        // conv4's outputChannels (128 for both branches), not cutoff-derived.
+        x = x.reshaped([batch, windowCount, 128])
+
+        let (hidden, cell) = splitState(state)
+        let (hSeq, cSeq) = lstm(x, hidden: hidden, cell: cell)
+        let lastH = hSeq[0..., -1, 0...]
+        let lastC = cSeq[0..., -1, 0...]
+        let newState = stacked([lastH, lastC], axis: 0)
+
+        var out = maximum(hSeq, 0)
+        out = sigmoid(finalConv(out))  // (N, W, 1); one frame per window
+        return (out.squeezed(axis: -1), newState)
     }
 
     private func splitState(_ s: MLXArray?) -> (MLXArray?, MLXArray?) {
@@ -135,6 +213,15 @@ public final class SileroVAD: Module {
     public let config: SileroVADConfig
     fileprivate let branch16k: SileroVADBranch
     fileprivate let branch8k: SileroVADBranch
+
+    /// Process-wide compiled batched-step cache (see `compiledStep(for:…)`).
+    private static let compiledStepCache = CompiledStepCache()
+
+    private static func compiledStep(
+        for branch: SileroVADBranch, batch: Int, windowCount: Int
+    ) -> (MLXArray, MLXArray) -> (MLXArray, MLXArray) {
+        compiledStepCache.step(for: branch, batch: batch, windowCount: windowCount)
+    }
 
     public init(_ config: SileroVADConfig) {
         self.config = config
@@ -192,7 +279,8 @@ public final class SileroVAD: Module {
     public func predictProba(
         _ audio: MLXArray,
         sampleRate: Int = 16000,
-        evalEvery: Int = 16
+        evalEvery: Int = 16,
+        windowBatch: Int = 1024
     ) throws -> MLXArray {
         let b = try branch(forSampleRate: sampleRate)
         let cs = b.config.chunkSize
@@ -216,21 +304,90 @@ public final class SileroVAD: Module {
 
         var outputs: [MLXArray] = []
         var state: MLXArray? = nil
-        var step = 0
-        var pos = ctx
-        while pos < a.dim(-1) {
-            let window = a[0..., (pos - ctx) ..< (pos + cs)]
-            let (out, newState) = b(window, state: state)
-            outputs.append(out)
-            state = newState
-            step += 1
-            pos += cs
-            if step % evalEvery == 0 {
-                asyncEval([out, newState])
+
+        if windowBatch <= 1 {
+            // Sequential path: one graph build/dispatch per window.
+            var step = 0
+            var pos = ctx
+            while pos < a.dim(-1) {
+                let window = a[0..., (pos - ctx) ..< (pos + cs)]
+                let (out, newState) = b(window, state: state)
+                outputs.append(out)
+                state = newState
+                step += 1
+                pos += cs
+                if step % evalEvery == 0 {
+                    asyncEval([out, newState])
+                }
             }
-        }
-        if !outputs.isEmpty, outputs.count % evalEvery != 0 {
-            asyncEval([outputs.last!, state!])
+            if !outputs.isEmpty, outputs.count % evalEvery != 0 {
+                asyncEval([outputs.last!, state!])
+            }
+        } else {
+            // Batched path: W windows per graph. Same math — the conv stack
+            // reduces each window to one frame and the LSTM consumes the
+            // windows as a time sequence — but orders of magnitude fewer
+            // graph builds and GPU dispatches (long-audio VAD was ~1.2 ms per
+            // 512-sample window, dominated by dispatch overhead).
+            //
+            // Two further overheads are removed here:
+            // - Window extraction used to create one slice node per window
+            //   (~1k nodes per batch); a single gather with a precomputed
+            //   index matrix does the same in ~4 nodes.
+            // - On GPU the per-batch step is wrapped in compile(): the LSTM
+            //   unroll is traced once and replayed from the compile cache, so
+            //   steady-state batches skip graph construction entirely and run
+            //   as a few fused kernels.
+            let n = a.dim(0)
+            let nWindows = (a.dim(-1) - ctx) / cs
+            let winLen = ctx + cs
+            let useCompile = Device.defaultDevice() == .gpu
+
+            // Window w starts at w*cs in `a` (the pre-context is already
+            // prepended), so row i of the index matrix is i*cs + [0..<winLen).
+            let maxBatch = min(windowBatch, nWindows)
+            let rowStarts = MLXArray(stride(from: 0, to: maxBatch * cs, by: cs).map(Int32.init))
+            let inRow = MLXArray((0 ..< winLen).map(Int32.init))
+            let baseIndices = rowStarts[0..., .newAxis] + inRow[.newAxis, 0...]  // (maxBatch, winLen)
+            let maxIndex = Int32(a.dim(-1) - 1)
+
+            var w = 0
+            while w < nWindows {
+                let bs = min(windowBatch, nWindows - w)
+                // Compiled steps have a fixed input shape: pad the final
+                // partial batch (gather is clamped, extra probs are dropped,
+                // and the polluted LSTM state is never used afterwards).
+                let effBs = useCompile ? maxBatch : bs
+                var indices = baseIndices[0 ..< effBs] + Int32(w * cs)
+                indices = minimum(indices, maxIndex)
+                let windows = take(a, indices.reshaped([-1]), axis: -1)
+                    .reshaped([n, effBs, winLen])
+                    .reshaped([n * effBs, winLen])
+
+                let out: MLXArray
+                if useCompile {
+                    let step = Self.compiledStep(for: b, batch: n, windowCount: effBs)
+                    // A zero LSTM state is bit-identical to the nil state
+                    // (addMM with a zero hidden adds exactly 0, and
+                    // sigmoid(f)*0 + i*g == i*g), which keeps the compiled
+                    // signature uniform across batches.
+                    let stateIn = state ?? MLXArray.zeros([2, n, 128])
+                    let (stepOut, newState) = step(windows, stateIn)
+                    out = bs == effBs ? stepOut : stepOut[0..., 0 ..< bs]
+                    if bs == effBs { state = newState }
+                } else {
+                    let (stepOut, newState) = b(
+                        windows: windows, batch: n, windowCount: bs, state: state
+                    )
+                    out = stepOut
+                    state = newState
+                }
+                outputs.append(out)
+                if !useCompile {
+                    asyncEval(state.map { [out, $0] } ?? [out])
+                }
+                w += bs
+            }
         }
 
         var probs = concatenated(outputs, axis: 1)
