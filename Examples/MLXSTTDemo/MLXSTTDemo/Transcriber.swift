@@ -1,0 +1,455 @@
+import Foundation
+import HuggingFace
+import MLX
+import MLXAudioCore
+import UIKit
+@preconcurrency import MLXAudioSTT
+@preconcurrency import MLXAudioVAD
+
+/// The two ASR models under test, downloaded from HuggingFace on first use.
+enum DemoModel: String, CaseIterable, Identifiable {
+    case fireRed
+    case parakeet
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .fireRed: "FireRedASR2 中文"
+        case .parakeet: "Parakeet English"
+        }
+    }
+
+    var repo: String {
+        switch self {
+        case .fireRed: "Kn90688/mlx-fireredasr"
+        case .parakeet: "Kn90688/mlx-parakeet" // 8bit quantized
+        }
+    }
+
+    /// Separator inserted between VAD segment texts (English words need spaces).
+    var joinSeparator: String {
+        switch self {
+        case .fireRed: ""
+        case .parakeet: " "
+        }
+    }
+
+    /// Approximate total download size, used to estimate progress because the
+    /// Xet download path in swift-huggingface reports no byte-level progress.
+    var approxDownloadBytes: Int64 {
+        switch self {
+        case .fireRed: 1_150_000_000 // ~1.1 GB bf16 safetensors
+        case .parakeet: 650_000_000 // ~600 MB 8bit
+        }
+    }
+}
+
+/// Long-form transcription pipeline: mirrors the SenseTranscription
+/// reference app's structure, but runs on MLX.
+///
+/// - Audio is decoded streaming into a raw 16 kHz PCM temp file — the full
+///   waveform is never held in memory (constant RAM for any duration).
+/// - <= 30 s: decode the whole clip in one shot.
+/// - > 30 s: Silero VAD over 10-minute slices read back from the PCM file
+///   (threshold 0.5, min speech 250 ms, min silence 500 ms, max segment
+///   20 s); each segment is decoded immediately and released. VAD and
+///   decoding run strictly serially — pipelining them was measured on
+///   device to gain nothing (concurrent MLX graphs slow the decoder as
+///   much as the overlap saves), so the simpler loop won.
+///
+/// Every step is logged to `AppLogger` (file-backed) so a hard crash on
+/// device can be localized from the last log line after relaunch.
+@MainActor
+final class Transcriber: ObservableObject {
+
+    @Published var status = "未加载模型"
+    @Published var progress: Double = 0
+    @Published var result = ""
+    @Published var stats = ""
+    @Published private(set) var isBusy = false
+    @Published private(set) var loadedModel: DemoModel?
+
+    private var model: (any STTGenerationModel)?
+    private var vad: SileroVAD?
+
+    private var log: AppLogger { AppLogger.shared }
+
+    /// @unchecked Sendable box so model loads can cross from a detached
+    /// (nonisolated) task back to the main actor without warnings.
+    private final class Box<T>: @unchecked Sendable {
+        let value: T
+        init(_ value: T) { self.value = value }
+    }
+
+    private static let fullDecodeLimitS = 30.0
+
+    /// Total size of all files under `url`, best-effort.
+    private nonisolated static func directorySize(_ url: URL) -> Int64 {
+        guard let enumerator = FileManager.default.enumerator(
+            at: url, includingPropertiesForKeys: [.fileSizeKey]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in enumerator {
+            total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+        return total
+    }
+
+    /// Sets the status label and records the same line to the crash-safe log.
+    private func step(_ message: String) {
+        status = message
+        log.log(message)
+    }
+
+    private nonisolated func formatHMS(_ secs: Double) -> String {
+        String(format: "%d:%02d:%02d", Int(secs) / 3600, (Int(secs) % 3600) / 60, Int(secs) % 60)
+    }
+
+    // MARK: - Model management
+
+    func ensureModel(_ kind: DemoModel, beamSize: Int) async throws {
+        if loadedModel == kind, model != nil { return }
+        unload()
+
+        // Pre-download with byte-level progress, into the same cache dir the
+        // loaders use, so fromPretrained/loadModel below hit the cache.
+        guard let repoID = Repo.ID(rawValue: kind.repo) else {
+            throw NSError(domain: "MLXSTTDemo", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "无效的模型仓库: \(kind.repo)",
+            ])
+        }
+        step("检查模型缓存 \(kind.repo) …")
+        let client = HubClient(cache: .default)
+
+        // The Xet download path (>16 MiB files) reports no progress, so
+        // estimate it by polling the cache directory size instead.
+        let cacheRoot = HubCache.default.cacheDirectory
+        let sizeBefore = Self.directorySize(cacheRoot)
+        let expected = kind.approxDownloadBytes
+        let poller = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, !Task.isCancelled else { return }
+                let delta = Self.directorySize(cacheRoot) - sizeBefore
+                guard delta > 0 else { continue }
+                let ratio = min(Double(delta) / Double(expected), 0.99)
+                self.progress = ratio
+                self.status = String(
+                    format: "下载模型 %lld / ~%lld MB (%@)",
+                    delta / 1_000_000, expected / 1_000_000, kind.repo
+                )
+            }
+        }
+        defer { poller.cancel() }
+
+        _ = try await ModelUtils.resolveOrDownloadModel(
+            client: client,
+            repoID: repoID,
+            requiredExtension: "safetensors"
+        )
+        progress = 1
+        log.log("model files ready: \(kind.repo)")
+
+        step("加载模型 \(kind.title) …")
+        let box: Box<any STTGenerationModel> = try await Task.detached {
+            switch kind {
+            case .fireRed:
+                return Box(try await FireRedASR2Model.fromPretrained(kind.repo))
+            case .parakeet:
+                return Box(try await STT.loadModel(modelRepo: kind.repo))
+            }
+        }.value
+        let loaded = box.value
+        log.log("model loaded: \(type(of: loaded))")
+
+        if let fr = loaded as? FireRedASR2Model {
+            step("预热模型…")
+            await Task.detached { fr.warmUp(beamSize: beamSize) }.value
+            log.log("warmup done")
+        }
+
+        model = loaded
+        loadedModel = kind
+        step("模型已加载:\(kind.title)")
+    }
+
+    func unload() {
+        model = nil
+        loadedModel = nil
+        Memory.clearCache()
+    }
+
+    /// Runs once per session, before any model load: a minimal MLX GPU
+    /// computation. Distinguishes "MLX/Metal broken on this device" from
+    /// model-specific crashes, and logs Metal availability + memory stats.
+    private func probeMLX() async {
+        guard !didProbeMLX else { return }
+        didProbeMLX = true
+        step("MLX GPU 自检…")
+        let info = GPU.deviceInfo()
+        log.log("GPU: \(info.architecture), maxWorkingSet=\(info.maxRecommendedWorkingSetSize / 1_048_576)MB")
+        let probeResult = await Task.detached { () -> String in
+            let a = MLXArray((0 ..< 4096).map { Float($0) })
+            let b = ((a * 2) + 1).sum()
+            eval(b)
+            return "MLX GPU probe OK: sum=\(b.item(Float.self))"
+        }.value
+        log.log(probeResult)
+    }
+
+    private var didProbeMLX = false
+
+    private func logMemory(_ tag: String) {
+        log.log("mem[\(tag)]: active=\(Memory.activeMemory / 1_048_576)MB "
+            + "peak=\(Memory.peakMemory / 1_048_576)MB "
+            + "cache=\(Memory.cacheMemory / 1_048_576)MB "
+            + "phys=\(Self.physFootprintMB())MB")
+    }
+
+    /// Process-wide physical footprint per the kernel — includes Metal driver
+    /// allocations that MLX's own accounting does not see.
+    private nonisolated static func physFootprintMB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return kr == KERN_SUCCESS ? Int(info.phys_footprint / 1_048_576) : -1
+    }
+
+    // MARK: - Transcription
+
+    func transcribe(url: URL, kind: DemoModel, beamSize: Int) async {
+        guard !isBusy else { return }
+        isBusy = true
+        defer {
+            isBusy = false
+            log.flush()
+        }
+        result = ""
+        stats = ""
+        progress = 0
+        log.log("transcribe start: \(url.lastPathComponent), model=\(kind.rawValue), beam=\(beamSize)")
+        log.log("device: \(AppLogger.deviceInfo())")
+
+        // Ask the system for extra time if the user locks the screen or
+        // backgrounds the app mid-transcription (same as SenseTranscription).
+        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "MLXSTT-Transcription") {
+            AppLogger.shared.log("background task expired!")
+        }
+        defer {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+            }
+        }
+
+        do {
+            await probeMLX()
+            try await ensureModel(kind, beamSize: beamSize)
+            guard let model else { return }
+            logMemory("after model load")
+            progress = 0
+
+            // Decode to a raw 16 kHz PCM temp file — memory stays constant
+            // regardless of duration (SenseTranscription's design).
+            step("读取音频…")
+            let sr = 16000
+            let pcm = try await Task.detached {
+                try StreamingAudioLoader.load16kToFile(url: url) { done, total in
+                    self.progress = done / max(total, 1)
+                    self.status = String(format: "读取音频 %.0f/%.0f s…", done, total)
+                } onLog: { msg in
+                    AppLogger.shared.log("loader: \(msg)")
+                }
+            }.value
+            defer { try? FileManager.default.removeItem(at: pcm.url) }
+            let totalSecs = pcm.seconds
+            log.log("audio decoded: \(pcm.samples) samples @ \(sr) Hz = \(totalSecs) s")
+            logMemory("after audio decode")
+
+            var texts: [String] = []
+            var inferSecs = 0.0
+            var segmentCount = 0
+
+            // Persist the transcript to Documents as we go: one open handle,
+            // append per segment (O(1), no atomic rewrite of the whole file),
+            // so a jetsam kill mid-run doesn't lose finished work. Visible in
+            // Files → On My iPhone → MLXSTTDemo.
+            let stamp = Date().timeIntervalSince1970
+            let transcriptURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("transcript_\(Int(stamp)).txt")
+            FileManager.default.createFile(atPath: transcriptURL.path, contents: nil)
+            let transcriptHandle = try? FileHandle(forWritingTo: transcriptURL)
+            defer { try? transcriptHandle?.close() }
+            log.log("transcript file: \(transcriptURL.lastPathComponent)")
+
+            func appendTranscript(_ text: String) {
+                guard !text.isEmpty else { return }
+                transcriptHandle?.write(Data((text + kind.joinSeparator).utf8))
+            }
+
+            if totalSecs <= Self.fullDecodeLimitS {
+                log.log("short clip, full decode")
+                step("转写中…")
+                let audio = try StreamingAudioLoader.readSlice(pcm, offset: 0, count: pcm.samples)
+                let (text, secs) = await decodeSegment(audio, index: 0, model: model, beamSize: beamSize)
+                inferSecs += secs
+                if !text.isEmpty { texts.append(text); appendTranscript(text) }
+                segmentCount = 1
+            } else {
+                // Silero VAD over 10-minute slices read back from the PCM
+                // file; each segment is decoded immediately and released,
+                // so peak memory is one slice (~38 MB) + one segment.
+                let vad = try await loadVAD()
+                let config = SpeechSegmentConfig(
+                    threshold: 0.5,
+                    minSpeechMs: 250,
+                    minSilenceMs: 500,
+                    speechPadMs: 30,
+                    mergeGapS: 0,
+                    maxChunkS: 20
+                )
+                let sliceSamples = 600 * sr
+
+                // Serial VAD-then-decode per slice. Pipelining the VAD with
+                // decoding was tried and reverted: any concurrently executing
+                // MLX graph slows the decoder ~3.5x for the duration of the
+                // overlap (on device, CPU and GPU VAD alike; not the Swift
+                // eval lock — collect was instant), so the overlap saved
+                // exactly as much as it cost. The two-phase
+                // submitSpeechSlice/collectSpeechSegments API remains in the
+                // library for a future MLX with better cross-workload
+                // concurrency.
+                let logger = AppLogger.shared
+                var pos = 0
+                while pos < pcm.samples {
+                    let end = min(pos + sliceSamples, pcm.samples)
+                    step("VAD 切分 \(pos / sr)…\(end / sr) s")
+                    // VAD inference is synchronous MLX work — keep it off the
+                    // main thread so the UI (and the log view) stays live.
+                    let tVad = CFAbsoluteTimeGetCurrent()
+                    let sliceSegments = try await Task.detached {
+                        let slice = try StreamingAudioLoader.readSlice(
+                            pcm, offset: pos, count: end - pos
+                        )
+                        return Box(try segmentSpeech(
+                            audio: slice, sampleRate: sr, vadModel: vad, config: config
+                        ))
+                    }.value.value
+                    log.log(String(
+                        format: "VAD slice %ds…: %d segments in %.2f s",
+                        pos / sr, sliceSegments.count, CFAbsoluteTimeGetCurrent() - tVad
+                    ))
+                    // Serial per-segment decode for both models. Batched
+                    // Parakeet decode (generateBatch with length-sorted
+                    // packing) was tried and reverted: -25% wall clock, but
+                    // the library batch path pads rows without an encoder
+                    // mask, which eats tokens at segment tails (real-model
+                    // A/B: "begins in" → "begins", "How much fun?" → "").
+                    for (chunk, off) in sliceSegments {
+                        let segSecs = Double(pos) / Double(sr) + Double(off)
+                        step(String(
+                            format: "转写中 第 %d 段 (%@ / %@)",
+                            segmentCount + 1, formatHMS(segSecs), formatHMS(totalSecs)
+                        ))
+                        let (text, secs) = await decodeSegment(
+                            chunk, index: segmentCount, model: model, beamSize: beamSize
+                        )
+                        inferSecs += secs
+                        if !text.isEmpty { texts.append(text); appendTranscript(text) }
+                        segmentCount += 1
+                        // Memory curve check: with Memory.cacheLimit set,
+                        // cache should plateau; without it grows ~14 MB/segment.
+                        if segmentCount % 25 == 0 {
+                            logMemory("segment \(segmentCount)")
+                        }
+                        progress = min((segSecs + Double(chunk.shape[0]) / Double(sr)) / totalSecs, 1)
+                        // No result UI publish mid-run — re-laying out a
+                        // growing Text made each segment progressively slower.
+                        // The transcript file above is the live record.
+                    }
+                    pos = end
+                    progress = Double(end) / Double(pcm.samples)
+                }
+            }
+            guard !texts.isEmpty else {
+                step("未检测到语音")
+                return
+            }
+
+            result = texts.joined(separator: kind.joinSeparator)
+            stats = String(
+                format: "音频 %.1f s | %d 段 | 推理 %.1f s | RTF %.3f",
+                totalSecs, segmentCount, inferSecs, inferSecs / max(totalSecs, 0.001)
+            )
+            transcriptHandle?.write(Data("\n\n---\n\(kind.title) | beam \(beamSize) | \(stats)\n".utf8))
+            log.log("transcript saved: \(transcriptURL.lastPathComponent)")
+            step("完成")
+            log.log(stats)
+        } catch {
+            log.log("ERROR: \(String(reflecting: error))")
+            status = "失败:\(error.localizedDescription)"
+        }
+    }
+
+    /// Decode one VAD segment off the main actor. Returns (trimmed text, seconds).
+    private func decodeSegment(
+        _ chunk: MLXArray, index: Int, model: any STTGenerationModel, beamSize: Int
+    ) async -> (String, Double) {
+        log.log("segment \(index): \(chunk.shape[0]) samples, decode start")
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let output = await Task.detached { () -> (STTOutput, Double, Double, Double) in
+            let t1 = CFAbsoluteTimeGetCurrent()
+            let start = CFAbsoluteTimeGetCurrent()
+            let out: STTOutput
+            if let fr = model as? FireRedASR2Model {
+                out = fr.generate(audio: chunk, beamSize: beamSize)
+            } else {
+                out = model.generate(audio: chunk, generationParameters: STTGenerateParameters())
+            }
+            return (out, t1 - t0, CFAbsoluteTimeGetCurrent() - start, CFAbsoluteTimeGetCurrent())
+        }.value
+        let tReturn = CFAbsoluteTimeGetCurrent() - output.3
+        log.log(String(
+            format: "segment %d: decode done in %.2f s (sched %.2f + infer %.2f + return %.2f), %d chars",
+            index, output.1 + output.2 + tReturn, output.1, output.2, tReturn, output.0.text.count
+        ))
+        return (output.0.text.trimmingCharacters(in: .whitespacesAndNewlines), output.2)
+    }
+
+    private func loadVAD() async throws -> SileroVAD {
+        if let vad { return vad }
+        // Prefer the bundled copy (silero-vad is only ~2 MB) so transcription
+        // never blocks on a network fetch; fall back to Hub download.
+        // XcodeGen adds resources flat, so the files carry a unique prefix and
+        // are re-materialized into a temp dir with the names SileroVAD expects.
+        if let configURL = Bundle.main.url(forResource: "silero-vad-config", withExtension: "json"),
+           let weightsURL = Bundle.main.url(forResource: "silero-vad-model", withExtension: "safetensors")
+        {
+            step("加载内置 VAD …")
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("silero-vad-bundled", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            for (src, name) in [(configURL, "config.json"), (weightsURL, "model.safetensors")] {
+                let dst = dir.appendingPathComponent(name)
+                if !FileManager.default.fileExists(atPath: dst.path) {
+                    try FileManager.default.copyItem(at: src, to: dst)
+                }
+            }
+            let vad = try SileroVAD.fromModelDirectory(dir)
+            self.vad = vad
+            log.log("VAD loaded (bundled)")
+            return vad
+        }
+        step("下载/加载 VAD …")
+        let vad = try await Task.detached {
+            Box(try await SileroVAD.fromPretrained("mlx-community/silero-vad"))
+        }.value.value
+        self.vad = vad
+        log.log("VAD loaded (hub)")
+        return vad
+    }
+}

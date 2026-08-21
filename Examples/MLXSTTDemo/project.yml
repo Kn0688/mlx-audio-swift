@@ -1,0 +1,58 @@
+name: MLXSTTDemo
+
+options:
+  minimumXcodeGenVersion: 2.45.0
+  developmentLanguage: zh-Hans
+  deploymentTarget:
+    iOS: "17.0"
+
+configs:
+  Debug: debug
+  Release: release
+
+packages:
+  mlx-audio-swift:
+    path: ../..
+  swift-huggingface:
+    url: https://github.com/huggingface/swift-huggingface.git
+    exactVersion: 0.8.1
+
+targets:
+  MLXSTTDemo:
+    type: application
+    platform: iOS
+    sources:
+      - path: MLXSTTDemo
+        excludes:
+          - Info.plist
+    dependencies:
+      - package: mlx-audio-swift
+        product: MLXAudioSTT
+      - package: mlx-audio-swift
+        product: MLXAudioCore
+      - package: mlx-audio-swift
+        product: MLXAudioVAD
+      - package: swift-huggingface
+        product: HuggingFace
+    settings:
+      base:
+        CURRENT_PROJECT_VERSION: 1
+        INFOPLIST_FILE: MLXSTTDemo/Info.plist
+        MARKETING_VERSION: 1.0
+        PRODUCT_BUNDLE_IDENTIFIER: com.mlxaudio.MLXSTTDemo
+        PRODUCT_NAME: MLXSTTDemo
+        SWIFT_VERSION: 5.0
+
+schemes:
+  MLXSTTDemo:
+    build:
+      targets:
+        MLXSTTDemo: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

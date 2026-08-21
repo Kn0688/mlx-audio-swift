@@ -53,8 +53,10 @@ Key dependencies (see `Package.swift` / `Package.resolved`):
   `mlx-audio-swift-stt`, `mlx-audio-swift-sts`, `mlx-audio-swift-lid`,
   `mlx-audio-swift-codec`. Each is a single `App.swift` with argument parsing.
 - `Tests/` — one test target `MLXAudioTests` (see Testing below).
-- `Examples/` — standalone SPM example apps (`VoicesApp`, `SimpleChat`) that
-  depend on the package locally; each has its own `Package.swift` and README.
+- `Examples/` — standalone example apps: `VoicesApp` and `SimpleChat` (SPM,
+  own `Package.swift` and README), and `MLXSTTDemo` (iOS STT app, XcodeGen —
+  run `generate.sh` after changing `project.yml`; on-device long-audio
+  lessons in OPTIMIZATION_NOTES.md §13).
 - `tools/parakeet-export` — separate SPM package (its own `Package.swift`)
   with convert/quantize/bench executables for Parakeet weights. See its
   README; it needs a swift.org 6.2 toolchain and manual `mlx.metallib`

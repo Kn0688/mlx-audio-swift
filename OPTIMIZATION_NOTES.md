@@ -828,6 +828,28 @@ gen_tokens 逐字一致(编译 ON 的轮次文本也一致——正确性无问�
      离群单文件复测(测量纪律见第五/九节);
   5. 转正标准:端到端净收益 ≥ 5% 且文本一致,再把默认值改为 true。
 
+### 2. Parakeet 批量与串行的文本对齐(encoder padding 掩码)
+
+- **状态**:未开始,根因已定位(排查过程见十五节"后续"小节)。
+  demo 因此回退到逐段串行;库级 `generateBatch` 保留但长音频管线
+  不用它。
+- **根因**:`ParakeetConformer` 不给 block 传 attention mask,
+  `compiledEncoderFeatures` 不传 `lengths`;padding 帧通过 attention
+  key 和 conv 边界污染有效帧,丢句尾词。
+- **修法**(预期可让批量与串行逐字对齐):
+  1. `ParakeetConformer.callAsFunction` 从 `outLengths` 构建加性 key
+     mask(`[B,1,1,T]`,padding 位 -1e9)传给每层 block;
+  2. block 内 conv 输入对 padding 位清零(`MLX.where(validMask, x, 0)`,
+     对齐单条输入尾部 conv 看到的零填充);
+  3. `compiledEncoderFeatures` 改为接收 `[features, lengths]` 两个输入;
+  4. mel 域保持零填充(掩码后 padding 值只影响 conv 边界,零正好与
+     单条输入一致)。
+- **验收**:先恢复真实模型冒烟测试(十五节"后续"第 4 条描述的版本),
+  要求批量与串行逐字一致;然后 demo 重新启用批量组批(注意按 slice
+  全局排序落盘,别再只按批内恢复),真机对比 246s 基线。
+- **Canary 注意**:`ParakeetConformer` 被 Canary 共用;只有传入
+  `lengths` 且存在短行时掩码才生效,单条/等长输入行为不变。
+
 ---
 
 ## 十二、encoder "0.5s 固定成本" 证伪 + warmUp()(2026-08-18)
@@ -890,3 +912,312 @@ gen_tokens 逐字一致(编译 ON 的轮次文本也一致——正确性无问�
 **"长度无关的固定成本"要先分离调用序号与输入形状**:同形状重复 + 反序
 对照各一轮,就能看出耗时是"第几次调用"的函数(预热)而不是"多长输入"
 的函数(固定成本)。每配置一个进程的批式矩阵会把预热误读成固定成本。
+
+---
+
+## 十三、iOS 真机长音频转写:从反复崩溃到 RTF 0.015(2026-08-20)
+
+> 场景:`Examples/MLXSTTDemo`(XcodeGen 工程,参照 SenseTranscription,
+> onnxruntime → MLX),iPhone(iOS 26,7GB 内存,GPU maxWorkingSet 5461MB),
+> Parakeet 8bit,1 小时 TED 英文(实际 3456.8s,44.1k 立体声 m4a)。
+> 本节所有结论都有真机日志支撑;定位手段是"全路径落盘日志 + 分段分解
+> 计时",不是猜。
+
+### 最终数据(同一文件,跨版本对比)
+
+| 阶段 | 首次能跑通的版本 | 最终版本 | 倍数 |
+|---|---|---|---|
+| 总耗时(点击→完成) | 19 min | **81 s** | 14× |
+| 纯推理(381 段累计) | 186 s | 50.7 s(RTF **0.015**) | 3.7× |
+| VAD 切分(每 10 分钟切片) | ~22 s | **4 s** | 5.5× |
+| 音频解码(44.1k→16k 单声道) | 45 s | **1.3 s** | 35× |
+| 段间 return 延迟 | 0→5s 锯齿增长 | **0.00 s** | 消除 |
+| 内存 | GPU cache 无限涨 → ~25min 被 jetsam | cache 平顶 511MB,phys 恒定 ~1.4GB | 稳定 |
+
+### 问题清单与修复(按发现顺序)
+
+1. **全量读音频 OOM(SIGABRT)**:库的 `loadAudioArray` 把整文件按源格式
+   读进一个 AVAudioPCMBuffer——4h 44.1k 立体声 float32 ≈ 5.5GB,8GB 设备
+   直接被杀。修复:**解码流式写临时 PCM 文件**(120s/块,显式 vDSP 降混
+   → AVAudioConverter 重采样),VAD/识别再按 10 分钟切片读回,段就绪立即
+   解码释放。峰值内存与音频时长解耦。(对齐 SenseTranscription 的结构:
+   它从不在内存里持有整段 16kHz 数组。)
+
+2. **VAD 走网络下载卡死**:Silero VAD 仅 2MB,但 `fromPretrained` 每次
+   都要解析远端 revision,镜像网络一卡就无限干等。修复:模型直接打进
+   bundle(`SileroVAD.fromModelDirectory`),网络仅作兜底。
+
+3. **MLX GPU buffer cache 无限增长 → jetsam(本节最重要的一条)**:
+   VAD 段长各不相同,MLX 的 buffer cache 按尺寸缓存显存块,尺寸一直出新
+   就无限增长——实测 **~14MB/段**,50 段 1271MB、100 段 1963MB,约 25
+   分钟后被 SIGKILL。**jetsam 无信号可捕获**(CrashCatcher 接不到),现象
+   就是"日志戛然而止 + 下次启动出现新 session"。修复一行:
+   `Memory.cacheLimit = 512 * 1024 * 1024`(超上限后下次分配自动回收最旧
+   缓存块)。512MB 的选择依据:单段(≤20s)稳态工作集 ~150MB(active
+   787MB / peak 935MB),512MB 已在回收空闲路径,推理耗时不降;更大只
+   占内存不产性能。**任何变长输入的长时 MLX 任务都应设置此上限。**
+
+4. **AAC `file.length` 是估算值**:20 分钟文件元数据报 1200.0s,实际只
+   解码出 1151.9s;按估算值读尾部时 `AVAudioFile.read` 返回失败且不带
+   NSError(Swift 侧抛 `_GenericObjCError.nilError`)。修复:读失败记日志
+   按 EOF 处理。推论:**时长元数据只能用于进度显示,不能用于循环控制。**
+
+5. **Debug 构建的标量降混慢 400 倍**:逐样本 Swift 循环在 -Onone 下不
+   向量化——4h 音频降混实测 172.5s(-O 下 0.4s)。真机调试默认 Debug,
+   所以这不是理论问题。修复:vDSP(`vDSP_vadd` + `vDSP_vsmul`),预编译
+   与优化级别无关,Debug 下 0.18s。**数值热点循环不要用裸 Swift 循环,
+   尤其当用户以 Debug 构建运行时。**
+
+6. **SwiftUI 大文本渲染拖垮主线程,还抢 GPU**:
+   - 症状:每段墙钟从 0.55s 平滑涨到 5s+,锯齿回落;纯推理时间全程
+     恒定。
+   - 分解计时(`sched`/`infer`/`return` 三段打点)定位:增长全部在
+     `return`——推理完成后的结果回主线程的等待,即主线程被渲染占满。
+   - 两个来源:结果 `Text` 开了 `.textSelection(.enabled)`(大文本走
+     TextKit 全量排版,文本越长每段重排越慢,O(N²) 总耗时);日志面板
+     每行发布,同样越涨越慢。
+   - 修复:转写中结果**不发布 UI**,按段追加写文件;日志只写文件,
+     面板改为手动刷新快照。
+   - 附带发现:UI 渲染和 MLX 推理共享 GPU——渲染负载下来后,**纯推理
+     本身也从 186s 降到 56s**(同文件同模型)。在真机上,UI 不是"推理
+     之外"的开销,它会直接拖慢推理。
+
+7. **Silero VAD 批量化(库级,`MLXAudioVAD`)**:旧路径每个 512 样本
+   窗口单独建图+派发(10 分钟切片 = 18750 次,~1.2ms/次,纯调度开销)。
+   利用"卷积栈把每个窗口压成 1 帧"的结构,把 W 个窗口重排成长度 W 的
+   序列让 LSTM 一次跑完(窗口即时间步,与逐窗递推数学等价)。
+   `predictProba` 新增 `windowBatch: Int = 1024` 参数,`windowBatch: 1`
+   保留逐窗路径作对照。真机 10 分钟切片 22s → **4s**。
+   - 注意:Mac 基准噪声极大(同配置两次差 4 倍,cache 污染),批量大小
+     ≥32 后桌面端收益看不清;真机收益是确定的。**这类派发开销优化以真机
+     数据为准。**
+
+### 验证
+
+- VAD 等价性:`predictProbaBatchedMatchesSequential`(随机权重,合成音频,
+  刻意不整除的批量)批量 vs 逐窗逐样本 diff < 1e-5,`SileroVADModelTests`
+  9/9。
+- 真机回归:1h 英文全程 0 崩溃,`mem[segment N]` 每 25 段采样 cache
+  平顶 511MB、phys 1350~1420MB 无趋势。
+
+### 测量纪律补充(第六条)
+
+- **真机对比必须先记录设备状态**:同代码同模型,仅因机身热状态/电量
+  不同,每 token 推理成本可差 67%(1.8ms vs 3.0ms/字符,两次会话各自
+  全程恒定)。demo 现在每次转写开始记录 battery/thermal/LPM。
+- **分解计时优于总耗时**:把"段耗时"拆成 sched/infer/return 后,一次
+  运行就排除了推理和调度,直接定位到渲染;没有分解时这个问题被错误
+  怀疑过内存、VAD、文件写三轮。
+- **jetsam(SIGKILL)不可捕获**:能捕获信号不代表进程不会被杀;"日志
+  中断点 + 无 CRASH 行 + cache 单调增长"即可确诊。
+
+### 剩余已知限制(demo 级,不阻塞)
+
+- VAD 按 10 分钟切片,片边界若恰在语音中间可能切掉/重复一两个字
+  (SenseTranscription 是连续流式喂 VAD,无此问题)。
+- 无转写取消按钮;`Memory.memoryLimit`(硬上限,jetsam 保险丝)未启用,
+  当前 phys 1.4GB 余量充足。
+
+## 十四、VAD/解码流水线化:一次完整的负结果(2026-08-20)
+
+VAD 切片占串行长音频转写的 ~1/3(3h40 英文:108s / 330s)。尝试把第 N+1
+片的 VAD 与第 N 片的解码重叠,四轮真机实验后**判定为负结果并回退**,demo
+保持"逐片串行"。
+
+### 尝试与数据(同一 3h40 文件,iPhone)
+
+| 方案 | 与 VAD 重叠的段的速率(每秒音频耗时) | 无重叠段 | 墙钟 |
+|---|---|---|---|
+| 串行基线 | — | 0.0167(冷机) | 330s |
+| GPU VAD + 即时 collect(带锁等待) | 0.067(3.5x 慢) | 0.019 | 328s |
+| CPU VAD + 两阶段 collect | 0.067 | 0.019 | 339s |
+| GPU VAD + 两阶段 collect | 0.071 | 0.019 | 336s |
+
+劣化精确锁定在"窗口前 ~6s"(= VAD 执行时段),之后立即满速。
+
+### 逐层排除的过程(教训:每个假设都要能证伪)
+
+1. **GPU 时间片争用**(最初假设)→ 换 CPU 跑 VAD,劣化不变,排除。
+2. **CPU 核被 BLAS 占满饿死解码派发线程** → `VECLIB_MAXIMUM_THREADS=2`
+   无效,排除。
+3. **mlx-swift 全局 evalLock 持锁等待**(真实存在):所有阻塞式读取
+   (`eval`/`asArray`/`item`/`synchronize`)持进程级锁直到图执行完。
+   流水线版 VAD 的收尾 `asArray` 持锁 ~6s/片,期间 decoder 的提交全部
+   阻塞。**修法**:库里把 `segmentSpeech` 拆成 `submitSpeechSlice`
+   (建图 + `asyncEval`,立即返回)与 `collectSpeechSegments`(物化 +
+   切段);demo 提前一片提交,解码完当前片后再 collect——collect 实测
+   0.00s,锁不再被持有。**但劣化依旧**,锁只是第二因。
+4. 最终剩余解释:**MLX C++ 调度器/分配器内部串行化**——任意并发执行的
+   图共享内部分配器锁等全局状态,userspace 无法绕过。此为推测,未在
+   MLX 源码层面确证。
+
+### 过程中顺手修的真 bug(保留)
+
+- **iOS 上 VAD CPU 前向必崩**:mlx-swift 的 `MLXNN.relu` 是 `compile()`
+  包装的,iOS 版 MLX 走 `no_cpu` 后端没有 CPU JIT 编译器,CPU eval 到
+  Compiled 原语即抛错;报错后数组 buffer 为空,旧代码直接 `asArray`
+  读空指针 SIGSEGV。修复:SileroVAD 前向改用原生 `maximum(x, 0)`(8 处,
+  数学等价);`detectSpeechRuns` 在读数据前 `eval` + `withError` 的
+  `error.check()`,MLX 层错误转成 Swift throw 而不是段错误。
+- 模拟器无法验证 MLX:iOS Simulator 上 MLX 的 Metal 设备初始化会
+  `std::string(nil)` abort(`MTLDevice.architecture.name` 为 nil,可用
+  `MLX_METAL_GPU_ARCH` 环境变量绕过),绕过后又撞 heap 限制——MLX 的
+  统一内存把所有数组(含 CPU 流的)分配为 Metal buffer,模拟器禁止
+  非 Private heap。结论:MLX 目前在 iOS 模拟器上跑不了任何计算。
+
+### 复测条件
+
+若未来 MLX 改善跨图并发(调度器/分配器粒度细化),可用库的
+`submitSpeechSlice`/`collectSpeechSegments` 两阶段 API 重开流水线,
+预期收益上限 = VAD 串行耗时(当前 ~5s/600s 片 ≈ 总时长 1/3)。判断指标:
+重叠窗口内每秒音频 decode 耗时是否回到窗口外水平(~0.019)。
+
+## 十五、Parakeet 段间批处理:decode -34%,RTF 0.017→0.011(2026-08-20)
+
+串行逐段解码是**派发瓶颈**而非算力瓶颈:RNNT/TDT 每 token 一轮
+"构图→提交→同步读回",单段 ~0.15s 中 90%+ 是 CPU 派发与 GPU↔CPU 同步
+延迟,GPU 利用率很低(真机跑 3h40 机身几乎不热)。
+
+### 做法
+
+库里已有现成的批量路径,这次只是让长音频管线用上它:
+
+- `ParakeetModel.generateBatch`:编码器按 batch 一次前向(compiled
+  encoder),TDT hybrid 解码器每一轮对所有活跃序列只做一次 joint 前向 +
+  一次同步读回,派发/同步成本被 batch 内所有段分摊。
+- demo(MLXSTTDemo)对每个 VAD 切片的段不再逐段 `generate`,改为
+  **按长度排序装箱 + padding 后样本数预算(3.5M ≈ 220s 音频)动态组批**,
+  批上限 32。两个要点缺一不可:
+  - **不排序直接按顺序切批**,批内长度参差,全部 pad 到最长段,实测
+    padding 浪费 ~1.8 倍,批量的收益被抵消殆尽(折算速率与串行持平);
+  - **不定预算直接 32 一批**,长段批的瞬时 active memory 冲到 2.8GB
+    (基线 787MB),真机直接 jetsam(日志无 CRASH 行、戛然而止)。
+
+### 结果(同一 3h40 英文文件,iPhone,段落数 1386)
+
+| 版本 | 墙钟 | 推理 | RTF | active 峰值 |
+|---|---|---|---|---|
+| 串行逐段(冷机) | 330s | 215.5s | 0.017 | ~950MB |
+| 批量(排序+预算装箱) | **246s(-25%)** | **142.0s(-34%)** | **0.011** | 1.8GB,平稳 |
+
+正确性:`ParakeetBatchParityTests`(批量 vs 逐段文本一致)17/17。
+
+### 新的瓶颈结构
+
+批量后 VAD 串行切分(~98s)重新占墙钟的 ~40%。第十四节的负结果是在
+"解码派发敏感"的前提下测的;批量后解码变成长 GPU 突发、对调度干扰
+不再敏感,**VAD 流水线化在新结构下可能重新成立**——如需再榨,这是
+下一个实验(预期上限 ~-30%:246s → ~150s)。
+
+### 后续:文本抽查暴露质量问题,demo 回退串行(2026-08-21)
+
+批量版第一次文本抽查(`mlx_en_3h40.txt` 串行 vs `_2` 批量)发现两类
+问题,**demo 已回退到逐段串行解码**;库级 `generateBatch` 保留(问题
+在 encoder,不在批量 API 本身)。
+
+1. **demo 组批恢复 bug(修复过,随回退移除)**:批内
+   `sorted(by: offset)` 只恢复单个 batch 内的顺序,文本却按 batch
+   (长度分组)顺序追加 → 全局乱序(3h40 文件里电池演讲混进 polio
+   演讲)。**教训:批量化验收必须抽查文本内容与顺序,只看速度、段数、
+   内存不够;而且 17 个 fixture 等价测试全绿也没能防住——见第 4 条。**
+2. **库级批量尾部词丢失(未修,转跟进项十一.2)**:真实模型三路径
+   实验(serial / hybrid plain / hybrid compiled):
+   - hybrid 批量 **B=1(无 padding)与 serial 逐字一致** → 解码逻辑
+     本身无差异;
+   - B>1 时丢句尾词(`begins in` → `begins`、`How much fun?` → 空);
+   - 根因:**encoder 不做 padding 掩码**——`ParakeetConformerBlock` 的
+     `mask` 参数存在但 `ParakeetConformer` 从未传入;compiled encoder
+     路径(`compiledEncoderFeatures`)甚至连 `lengths` 都没传。padding
+     帧通过 attention(作为 key 参与 softmax)和 conv(核跨越边界)
+     污染有效帧;
+   - padding **值**的实验(均未解决,因为值不是关键):per-bin min
+     (静音代理)和解析静音帧(`log(guard)` 经该行归一化)结果一致,
+     反而在静音段产生幻听;零填充(mean 能量)丢尾词。
+3. **compiled batch step 实验(已实现并验证等价,随回退移除,未保留
+   代码)**:把 hybrid 每轮融成一张 `compile` 图,固定 batch + 图内
+   `where` 提交 LSTM 状态(替代每轮 O(B) 切片/concat 的 gather/merge)。
+   fixture 31/31 全绿,真实模型 compiled==plain 逐字一致;真机 A/B
+   因 thermal=fair 起步被热状态污染,未定论。若批量重新启用,可按
+   本节思路重做,工作量约半天。
+4. **fixture 盲区(教训第七条)**:`ParakeetBatchParityTests` 的零权重
+   玩具模型每行输出相同,**测不出行交叉、顺序错乱和数值漂移**。真实
+   模型冒烟测试(8 段不同语音、长度乱序装箱、排列不变性断言、
+   B=1 探针)在本轮编写并发挥了决定性作用,随回退一并移除;**恢复
+   批量时必须先恢复该测试**。
+
+回退后 demo 与串行逐字对齐,3h40 墙钟回到 ~330s。批量及其后续优化
+(compiled step、VAD 流水线复测)全部以"先修 encoder 掩码"为前提。
+
+## 十六、Silero VAD:compile() 步进 + gather 取窗,VAD 再快 ~2x(2026-08-21)
+
+### 背景
+
+demo 回退串行解码后(十五节),3h40 英文文件 iPhone 墙钟 ~330s 的
+构成:推理 ~215-230s,**VAD ~98s(42%)**;中文 3h48 文件 VAD ~147s
+(decode 2893s,占比 5%)。VAD 在快解码器(parakeet)场景成为
+相对瓶颈。
+
+### 诊断:瓶颈是每张图的节点数,不是批次固定开销
+
+MLX Swift 的 `LSTM`(Recurrent.swift)把时序循环**展开进计算图**:
+每窗 ~15 个节点(1 addMM + split + 3 sigmoid + tanh + mul/add),600s
+切片 18750 窗 ≈ 28 万节点。windowBatch 扫描(Mac GPU,600s 噪声):
+
+| windowBatch | 耗时 |
+|---|---|
+| 256 | 5.47 s |
+| 1024 | 4.98 s |
+| 4096 | 7.13 s |
+| 8192 | 9.85 s |
+| 全量单图 | 7.40 s |
+
+批次越大越慢 → 每批固定开销可忽略,成本 ∝ 节点数(图构建 + 派发)。
+**调 windowBatch 是死路,要减少每窗节点数。**
+
+### 做法(SileroVAD.swift `predictProba` 批量路径)
+
+1. **compile() 包住每批步进**:`compile { (windows, state) in branch(...) }`。
+   关键机制(读 Transforms+Compile.swift 源码确认):编译图缓存以
+   `CompiledFunction` 实例 id 为键,**缓存命中时完全跳过 Swift 侧图
+   重建**,直接 kernel 派发,且逐元素算子被 Metal JIT 融合。因此编译
+   闭包必须活得比一次 `predictProba` 调用久——缓存挂在模型/进程上,
+   不能在函数内临时创建。
+2. **gather 取窗替代逐窗切片**:原来每批 1024 个 slice 节点 + stack;
+   现在一张预算好的索引矩阵(按批复用,每批只做一次标量加法)+
+   一次 `take`,~4 个节点。
+3. **零 LSTM 状态 ≡ nil 状态(位级一致)**:`addMM(x, 0, Wh)` 精确等于
+   `x`,`sigmoid(f)*0 + i*g == i*g` —— 首批传 `zeros([2, n, 128])`,
+   编译签名恒定。
+4. **末批 padding 到满批**(编译图形状固定):gather 索引 clamp 到
+   数组尾,多余概率切片丢弃,被污染的 LSTM 状态直接弃用(末批之后
+   没有后续批)。
+5. **仅 GPU 启用**(`Device.defaultDevice() == .gpu`),CPU 回退非
+   编译路径——MLX 没有 CPU 编译后端(参见 iOS relu 崩溃修复)。
+
+### 结果(Mac GPU,600s / 18750 窗,真实模型)
+
+| 版本 | 耗时 | 与串行路径 max|diff| |
+|---|---|---|
+| 改前(wb=1024) | 4.98 s | — |
+| compile+gather(wb=1024) | **2.5 s** | 3.6e-06 |
+
+compiled wb 扫描:512→2.8s,1024→2.6s,2048→5.2s,4096→11.0s
+(编译大图成本超线性),**wb=1024 仍是最优默认值**。
+真机预期:VAD ~98s → ~50s,EN 3h40 墙钟 ~330s → ~280s。
+
+### 坑:CompiledFunction 析构竞态(SIGILL)
+
+实例级缓存时测试进程**不确定崩溃**(EXC_CRASH/SIGILL,崩溃线程在
+`mlx::core::array::ArrayDesc::~ArrayDesc` 的 unordered_map 插入里):
+`CompiledFunction.deinit` → `mlx_detail_compile_erase` 与图拆除在
+worker 线程上竞态。修复:**编译闭包进程级常驻**(`CompiledStepCache`,
+键 = `ObjectIdentifier(branch)` + 形状——闭包强引用 branch,地址即
+键永久有效,不会撞上复用地址)。缓存条目钉住模型权重,VAD 实例实际
+是长生命周期单例,可接受。排查教训:**xcodebuild 测试失败先看是不是
+编译错误**(本轮把 Swift 6 静态属性并发报错误判成崩溃复现,白跑数轮);
+print 定位要写 stderr(stdout 重定向到管道时是块缓冲,崩溃会丢尾部)。
+
+### 验证
+
+`SileroVADModelTests` 10/10 连续三轮全绿(改前该套件因崩溃无法完整
+跑完);demo iOS 构建通过;真机回归待跑。

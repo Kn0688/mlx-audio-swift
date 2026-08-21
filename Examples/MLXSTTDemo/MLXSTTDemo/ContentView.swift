@@ -1,0 +1,271 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ContentView: View {
+    @StateObject private var recorder = AudioRecorder()
+    @StateObject private var transcriber = Transcriber()
+    @ObservedObject private var logger = AppLogger.shared
+
+    @State private var selectedModel: DemoModel = .fireRed
+    @State private var beamSize = 3
+    @State private var audioURL: URL?
+    @State private var showImporter = false
+    @State private var showPermissionAlert = false
+    @State private var shareItem: URL?
+    @State private var showShareSheet = false
+    @State private var showLog = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                Picker("模型", selection: $selectedModel) {
+                    ForEach(DemoModel.allCases) { model in
+                        Text(model.title).tag(model)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if selectedModel == .fireRed {
+                    Stepper("Beam size: \(beamSize)", value: $beamSize, in: 1 ... 5)
+                }
+
+                // MARK: Audio source
+                HStack(spacing: 24) {
+                    Button {
+                        toggleRecording()
+                    } label: {
+                        Label(
+                            recorder.isRecording ? "停止 \(formatTime(recorder.elapsed))" : "录音",
+                            systemImage: recorder.isRecording ? "stop.circle.fill" : "mic.circle.fill"
+                        )
+                        .font(.title2)
+                    }
+                    .disabled(transcriber.isBusy)
+                    .tint(recorder.isRecording ? .red : .accentColor)
+
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Label("导入音视频", systemImage: "square.and.arrow.down")
+                            .font(.title2)
+                    }
+                    .disabled(recorder.isRecording || transcriber.isBusy)
+                }
+
+                if let audioURL {
+                    Text(audioURL.lastPathComponent)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Button {
+                        startTranscription()
+                    } label: {
+                        Label("开始转写", systemImage: "waveform")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(transcriber.isBusy || recorder.isRecording)
+                }
+
+                // MARK: Status
+                if transcriber.isBusy || !transcriber.status.isEmpty {
+                    VStack(spacing: 4) {
+                        if transcriber.isBusy {
+                            ProgressView(value: transcriber.progress)
+                        }
+                        Text(transcriber.status)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !transcriber.stats.isEmpty {
+                    Text(transcriber.stats)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                // MARK: Result
+                ScrollView {
+                    // .textSelection on a large Text triggers full TextKit
+                    // layout on every change — it got ~15x slower per segment
+                    // over a 1 h run. Only enable selection when idle.
+                    if transcriber.isBusy {
+                        Text(transcriber.result.isEmpty ? "转写结果会显示在这里" : transcriber.result)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                            .foregroundStyle(transcriber.result.isEmpty ? .secondary : .primary)
+                    } else {
+                        Text(transcriber.result.isEmpty ? "转写结果会显示在这里" : transcriber.result)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                            .foregroundStyle(transcriber.result.isEmpty ? .secondary : .primary)
+                            .textSelection(.enabled)
+                    }
+                }
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                if !transcriber.result.isEmpty {
+                    Button {
+                        exportResult()
+                    } label: {
+                        Label("导出结果", systemImage: "square.and.arrow.up")
+                    }
+                    .font(.callout)
+                }
+
+                if transcriber.loadedModel != nil {
+                    Button("释放模型内存", role: .destructive) {
+                        transcriber.unload()
+                        transcriber.status = "模型已卸载"
+                    }
+                    .font(.caption)
+                }
+
+                // MARK: Log (crash-safe, file-backed)
+                DisclosureGroup("日志", isExpanded: $showLog) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                // Snapshot view — logger.text only updates on
+                                // expand/refresh, never during a run.
+                                Text(logger.text)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .id("logBottom")
+                            }
+                            .frame(maxHeight: 120)
+                            .onAppear { proxy.scrollTo("logBottom") }
+                        }
+                        HStack {
+                            Button {
+                                logger.flush()
+                            } label: {
+                                Label("刷新", systemImage: "arrow.clockwise")
+                            }
+                            Button {
+                                logger.flush()
+                                shareItem = logger.fileURL
+                                showShareSheet = true
+                            } label: {
+                                Label("导出日志", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                        .font(.caption)
+                    }
+                }
+                .font(.caption)
+                .onChange(of: showLog) { _, expanded in
+                    if expanded { logger.flush() }
+                }
+            }
+            .padding()
+            .navigationTitle("MLX STT Demo")
+            .fileImporter(
+                isPresented: $showImporter,
+                allowedContentTypes: [.audio, .movie],
+                allowsMultipleSelection: false
+            ) { result in
+                handleImport(result)
+            }
+            .sheet(isPresented: $showShareSheet) {
+                if let shareItem {
+                    ShareSheet(items: [shareItem])
+                }
+            }
+            .alert("需要麦克风权限", isPresented: $showPermissionAlert) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text("请在系统设置中允许访问麦克风后再录音。")
+            }
+        }
+        // Keep the screen on while the app is open — long transcriptions
+        // would otherwise be suspended when the device auto-locks. Setting it
+        // in onAppear (not just App.init) guards against the system resetting
+        // the idle timer before the UI is up.
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+    }
+
+    // MARK: - Actions
+
+    private func toggleRecording() {
+        if recorder.isRecording {
+            if let url = recorder.stop() {
+                audioURL = url
+            }
+        } else {
+            Task {
+                if await recorder.requestPermission() {
+                    do {
+                        try recorder.start()
+                    } catch {
+                        transcriber.status = "录音失败:\(error.localizedDescription)"
+                    }
+                } else {
+                    showPermissionAlert = true
+                }
+            }
+        }
+    }
+
+    private func startTranscription() {
+        guard let audioURL else { return }
+        AppLogger.shared.log("tap 开始转写: \(audioURL.lastPathComponent), model=\(selectedModel.rawValue)")
+        Task {
+            await transcriber.transcribe(url: audioURL, kind: selectedModel, beamSize: beamSize)
+        }
+    }
+
+    private func handleImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let src = urls.first else { return }
+            AppLogger.shared.log("import start: \(src.lastPathComponent)")
+            transcriber.status = "导入中…(视频会先提取音轨)"
+            Task {
+                do {
+                    audioURL = try await MediaImport.importFile(src)
+                    AppLogger.shared.log("import done: \(audioURL?.lastPathComponent ?? "?")")
+                    transcriber.status = "已导入:\(src.lastPathComponent)"
+                } catch {
+                    AppLogger.shared.log("ERROR import: \(String(reflecting: error))")
+                    transcriber.status = "导入失败:\(error.localizedDescription)"
+                }
+            }
+        case .failure(let error):
+            AppLogger.shared.log("ERROR picker: \(String(reflecting: error))")
+            transcriber.status = "导入失败:\(error.localizedDescription)"
+        }
+    }
+
+    private func exportResult() {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let stamp = formatter.string(from: Date())
+        var content = transcriber.result
+        if !transcriber.stats.isEmpty {
+            content += "\n\n---\n\(selectedModel.title) | beam \(selectedModel == .fireRed ? beamSize : 0) | \(transcriber.stats)\n"
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("transcript_\(stamp).txt")
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            shareItem = url
+            showShareSheet = true
+        } catch {
+            transcriber.status = "导出失败:\(error.localizedDescription)"
+        }
+    }
+
+    private func formatTime(_ t: TimeInterval) -> String {
+        String(format: "%d:%02d", Int(t) / 60, Int(t) % 60)
+    }
+}
+
+#Preview {
+    ContentView()
+}
