@@ -416,6 +416,77 @@ final class FireRedASR2PositionwiseFeedForward: Module {
     }
 }
 
+/// Decoder self-attention with a fused QKV projection: one matmul per step
+/// instead of three (w_qs/w_ks/w_vs are fused into `w_qkv` at load time —
+/// see `FireRedASR2Model.sanitize`). Incremental decoding is dispatch-bound
+/// (~350 tiny kernels per token at ~45 µs each), so every kernel removed
+/// from the step is a direct win.
+final class FireRedASR2DecoderSelfAttention: Module {
+    let nHead: Int
+    let dK: Int
+    let scale: Float
+
+    @ModuleInfo(key: "w_qkv") var wQkv: Linear
+    @ModuleInfo(key: "fc") var fc: Linear
+
+    init(dModel: Int, nHead: Int) {
+        self.nHead = nHead
+        self.dK = dModel / nHead
+        self.scale = 1.0 / sqrt(Float(self.dK))
+
+        self._wQkv.wrappedValue = Linear(dModel, 3 * nHead * dK)
+        self._fc.wrappedValue = Linear(nHead * dK, dModel)
+    }
+
+    /// Project x to queries/keys/values with one matmul; each returned as
+    /// [B, nHead, T, dK].
+    func projectQKV(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        let batch = x.shape[0]
+        let time = x.shape[1]
+        let fused = wQkv(x)
+        let dim = nHead * dK
+        func splitHeads(_ y: MLXArray) -> MLXArray {
+            y.reshaped([batch, time, nHead, dK]).transposed(0, 2, 1, 3)
+        }
+        return (
+            splitHeads(fused[0..., 0..., 0..<dim]),
+            splitHeads(fused[0..., 0..., dim..<(2 * dim)]),
+            splitHeads(fused[0..., 0..., (2 * dim)...])
+        )
+    }
+
+    func callAsFunction(_ x: MLXArray, mask: MLXArray? = nil) -> MLXArray {
+        let (queries, keys, values) = projectQKV(x)
+        return attend(queries: queries, keys: keys, values: values, mask: mask)
+    }
+
+    /// Attention over pre-projected queries/keys/values in [B, nHead, T, dK]
+    /// layout; returns [B, Tq, dModel] after the output projection.
+    func attend(
+        queries qProj: MLXArray,
+        keys kProj: MLXArray,
+        values vProj: MLXArray,
+        mask: MLXArray? = nil
+    ) -> MLXArray {
+        let batch = qProj.shape[0]
+
+        let additiveMask = mask.map {
+            let zero = MLXArray.zeros($0.shape, dtype: qProj.dtype)
+            let negInf = MLXArray.full($0.shape, values: MLXArray(Float(-1e9)), dtype: qProj.dtype)
+            return MLX.where($0, zero, negInf).expandedDimensions(axis: 1)
+        }
+        let attended = MLXFast.scaledDotProductAttention(
+            queries: qProj,
+            keys: kProj,
+            values: vProj,
+            scale: scale,
+            mask: additiveMask
+        )
+        let output = attended.transposed(0, 2, 1, 3).reshaped([batch, qProj.shape[2], nHead * dK])
+        return fc(output)
+    }
+}
+
 /// Per-layer self-attention KV cache for incremental decoding. Keys/values
 /// are stored post-projection in [B, nHead, T, dK] layout.
 public struct FireRedASR2DecoderKVCache {
@@ -447,7 +518,7 @@ struct FireRedASR2DecoderKVBufferCache {
 
 final class FireRedASR2DecoderLayer: Module {
     @ModuleInfo(key: "self_attn_norm") var selfAttnNorm: LayerNorm
-    @ModuleInfo(key: "self_attn") var selfAttn: FireRedASR2DecoderMultiHeadAttention
+    @ModuleInfo(key: "self_attn") var selfAttn: FireRedASR2DecoderSelfAttention
     @ModuleInfo(key: "cross_attn_norm") var crossAttnNorm: LayerNorm
     @ModuleInfo(key: "cross_attn") var crossAttn: FireRedASR2DecoderMultiHeadAttention
     @ModuleInfo(key: "mlp_norm") var mlpNorm: LayerNorm
@@ -455,7 +526,7 @@ final class FireRedASR2DecoderLayer: Module {
 
     init(dModel: Int, nHead: Int) {
         self._selfAttnNorm.wrappedValue = LayerNorm(dimensions: dModel)
-        self._selfAttn.wrappedValue = FireRedASR2DecoderMultiHeadAttention(dModel: dModel, nHead: nHead)
+        self._selfAttn.wrappedValue = FireRedASR2DecoderSelfAttention(dModel: dModel, nHead: nHead)
         self._crossAttnNorm.wrappedValue = LayerNorm(dimensions: dModel)
         self._crossAttn.wrappedValue = FireRedASR2DecoderMultiHeadAttention(dModel: dModel, nHead: nHead)
         self._mlpNorm.wrappedValue = LayerNorm(dimensions: dModel)
@@ -468,7 +539,7 @@ final class FireRedASR2DecoderLayer: Module {
         selfAttnMask: MLXArray? = nil
     ) -> MLXArray {
         let xNorm = selfAttnNorm(x)
-        var y = x + selfAttn(xNorm, k: xNorm, v: xNorm, mask: selfAttnMask)
+        var y = x + selfAttn(xNorm, mask: selfAttnMask)
         y = y + crossAttn(crossAttnNorm(y), k: encoderOutput, v: encoderOutput)
         y = y + mlp(mlpNorm(y))
         return y
@@ -485,14 +556,15 @@ final class FireRedASR2DecoderLayer: Module {
         cache: FireRedASR2DecoderKVCache?
     ) -> (MLXArray, FireRedASR2DecoderKVCache) {
         let xNorm = selfAttnNorm(x)
-        var keys = selfAttn.projectKeys(xNorm)
-        var values = selfAttn.projectValues(xNorm)
+        let (queries, newKeys, newValues) = selfAttn.projectQKV(xNorm)
+        var keys = newKeys
+        var values = newValues
         if let cache {
             keys = MLX.concatenated([cache.keys, keys], axis: 2)
             values = MLX.concatenated([cache.values, values], axis: 2)
         }
 
-        var y = x + selfAttn.attend(queries: selfAttn.projectQueries(xNorm), keys: keys, values: values)
+        var y = x + selfAttn.attend(queries: queries, keys: keys, values: values)
         y = y + crossAttn.attend(
             queries: crossAttn.projectQueries(crossAttnNorm(y)),
             keys: crossKeys,
@@ -514,8 +586,7 @@ final class FireRedASR2DecoderLayer: Module {
         bufferCache: inout FireRedASR2DecoderKVBufferCache
     ) -> MLXArray {
         let xNorm = selfAttnNorm(x)
-        let newKeys = selfAttn.projectKeys(xNorm)
-        let newValues = selfAttn.projectValues(xNorm)
+        let (queries, newKeys, newValues) = selfAttn.projectQKV(xNorm)
 
         let start = bufferCache.length
         let end = start + newKeys.shape[2]
@@ -541,7 +612,7 @@ final class FireRedASR2DecoderLayer: Module {
         bufferCache.length = end
 
         var y = x + selfAttn.attend(
-            queries: selfAttn.projectQueries(xNorm),
+            queries: queries,
             keys: bufferCache.keys[0..., 0..., 0..<end, 0...],
             values: bufferCache.values[0..., 0..., 0..<end, 0...]
         )
@@ -763,8 +834,7 @@ final class FireRedASR2TransformerDecoder: Module {
                 let crossValues = arrays[header + 3 * n + index]
 
                 let xNorm = layer.selfAttnNorm(hiddenStates)
-                let newKeys = layer.selfAttn.projectKeys(xNorm)
-                let newValues = layer.selfAttn.projectValues(xNorm)
+                let (queries, newKeys, newValues) = layer.selfAttn.projectQKV(xNorm)
                 // Static-shape KV append: the write position is data (the
                 // one-hot mask), so the graph shape never changes per step.
                 let keysOut = MLX.where(writeMask, newKeys, keys)
@@ -773,7 +843,7 @@ final class FireRedASR2TransformerDecoder: Module {
                 updatedValues.append(valuesOut)
 
                 var y = hiddenStates + layer.selfAttn.attend(
-                    queries: layer.selfAttn.projectQueries(xNorm),
+                    queries: queries,
                     keys: keysOut,
                     values: valuesOut,
                     mask: attnMask
@@ -1366,7 +1436,51 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             sanitized["decoder.tgt_word_prj.weight"] = tied
         }
 
-        return sanitized
+        return fuseDecoderQKV(weights: sanitized)
+    }
+
+    /// Fuse decoder self-attention Q/K/V projections into a single `w_qkv`
+    /// weight so each incremental decode step runs one projection matmul per
+    /// layer instead of three. Handles both dense and int4-packed
+    /// checkpoints: per-row-group quantization concatenates exactly along
+    /// the output dim (packed weights, scales and quant biases alike).
+    /// `w_ks` carries no linear bias, so the fused bias inserts zeros for
+    /// the K block. Idempotent: fused checkpoints have no `w_qs` keys left.
+    static func fuseDecoderQKV(weights: [String: MLXArray]) -> [String: MLXArray] {
+        var out = weights
+        for key in weights.keys where key.hasSuffix("self_attn.w_qs.weight") {
+            let base = String(key.dropLast("w_qs.weight".count))
+            guard let qWeight = weights[base + "w_qs.weight"],
+                let kWeight = weights[base + "w_ks.weight"],
+                let vWeight = weights[base + "w_vs.weight"]
+            else { continue }
+
+            out[base + "w_qkv.weight"] = MLX.concatenated([qWeight, kWeight, vWeight], axis: 0)
+
+            if let qBias = weights[base + "w_qs.bias"],
+                let vBias = weights[base + "w_vs.bias"]
+            {
+                let zeroBias = MLXArray.zeros([qBias.shape[0]], dtype: qBias.dtype)
+                out[base + "w_qkv.bias"] = MLX.concatenated([qBias, zeroBias, vBias], axis: 0)
+            }
+            if let qScales = weights[base + "w_qs.scales"],
+                let kScales = weights[base + "w_ks.scales"],
+                let vScales = weights[base + "w_vs.scales"],
+                let qBiases = weights[base + "w_qs.biases"],
+                let kBiases = weights[base + "w_ks.biases"],
+                let vBiases = weights[base + "w_vs.biases"]
+            {
+                out[base + "w_qkv.scales"] = MLX.concatenated([qScales, kScales, vScales], axis: 0)
+                out[base + "w_qkv.biases"] = MLX.concatenated([qBiases, kBiases, vBiases], axis: 0)
+            }
+
+            for proj in ["w_qs", "w_ks", "w_vs"] {
+                for suffix in ["weight", "bias", "scales", "biases"] {
+                    out[base + proj + "." + suffix] = nil
+                }
+            }
+        }
+        return out
     }
 
     public static func fromDirectory(_ modelDirectory: URL) throws -> FireRedASR2Model {
@@ -1396,12 +1510,17 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
 
         // Instantiate QuantizedLinear only for layers whose checkpoint carries
         // quantized weights (`<path>.scales`), leaving everything else untouched.
+        // The fused `self_attn.w_qkv` must resolve its constituents' settings
+        // BEFORE the generic lookup — the config carries an 8-bit default that
+        // would otherwise win over the constituents' 4-bit entries.
         if let perLayerQuant = quantConfig.perLayerQuantization {
             quantize(model: model) { path, _ in
-                if sanitized["\(path).scales"] != nil {
-                    return perLayerQuant.quantization(layer: path)?.asTuple
+                guard sanitized["\(path).scales"] != nil else { return nil }
+                if path.hasSuffix("self_attn.w_qkv") {
+                    let qsPath = path.replacingOccurrences(of: "w_qkv", with: "w_qs")
+                    return perLayerQuant.quantization(layer: qsPath)?.asTuple
                 }
-                return nil
+                return perLayerQuant.quantization(layer: path)?.asTuple
             }
         }
 

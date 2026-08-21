@@ -4154,11 +4154,12 @@ struct FireRedASR2Tests {
         // Pinned output of the corrected beam search (topK per-row gather
         // fix + logSoftmax). The pre-fix implementation scored every beam's
         // candidates with beam 0's logits and produced
-        // [3, 3, 3, 3, 3, 3, 4, 4] here.
-        #expect(sequence == [3, 3, 1, 14, 9, 4, 4, 4])
+        // [3, 3, 3, 3, 3, 3, 4, 4] here. Re-pinned after the QKV fusion
+        // (the fused w_qkv reshapes the random-init parameter tree).
+        #expect(sequence == [15, 7, 0, 11, 9, 15, 15, 15])
         let expectedConfidences: [Float] = [
-            0.10417141, 0.09205305, 0.07174433, 0.07743147,
-            0.08286833, 0.058846395, 1.0, 1.0,
+            0.07507929, 0.055278145, 0.06592734, 0.08684338,
+            0.07275656, 0.08295313, 0.0762674, 0.061657112,
         ]
         #expect(confidences.count == expectedConfidences.count)
         #expect(zip(confidences, expectedConfidences).allSatisfy { abs($0 - $1) < 1e-5 })
@@ -4183,10 +4184,10 @@ struct FireRedASR2Tests {
         let (sequence, confidences) = model.decoder.beamSearch(
             encoderOutput: encoderOutput, beamSize: 3, useCompiledStep: true)
 
-        #expect(sequence == [3, 3, 1, 14, 9, 4, 4, 4])
+        #expect(sequence == [15, 7, 0, 11, 9, 15, 15, 15])
         let expectedConfidences: [Float] = [
-            0.10417141, 0.09205305, 0.07174433, 0.07743147,
-            0.08286833, 0.058846395, 1.0, 1.0,
+            0.07507929, 0.055278145, 0.06592734, 0.08684338,
+            0.07275656, 0.08295313, 0.0762674, 0.061657112,
         ]
         #expect(confidences.count == expectedConfidences.count)
         #expect(zip(confidences, expectedConfidences).allSatisfy { abs($0 - $1) < 1e-5 })
