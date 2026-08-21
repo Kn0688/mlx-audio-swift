@@ -204,7 +204,20 @@ final class Transcriber: ObservableObject {
         log.log("mem[\(tag)]: active=\(Memory.activeMemory / 1_048_576)MB "
             + "peak=\(Memory.peakMemory / 1_048_576)MB "
             + "cache=\(Memory.cacheMemory / 1_048_576)MB "
-            + "phys=\(Self.physFootprintMB())MB")
+            + "phys=\(Self.physFootprintMB())MB "
+            + "thermal=\(Self.thermalStateName())")
+    }
+
+    /// Thermal pressure at log time — long transcriptions throttle, and the
+    /// per-segment mem lines are the only place to see when it kicks in.
+    private nonisolated static func thermalStateName() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: "nominal"
+        case .fair: "fair"
+        case .serious: "serious"
+        case .critical: "critical"
+        @unknown default: "?"
+        }
     }
 
     /// Process-wide physical footprint per the kernel — includes Metal driver
