@@ -1397,6 +1397,38 @@ KV 版的 0.118 在降频噪声内持平,开局未降频段 0.76 vs 0.74 s/seg
 真机 RTF 全链路(3h48,iPhone,beam3):串行 fp32 0.209 → batch2
 (tiled)0.165 → batch4+GQA 0.132 → +fp16 KV **0.118**(最终配置)。
 
+### 增补4:热约束边界确认——batch8 / compiled step / 温控调速均无效(次日)
+
+增补3 之后围绕"真机 RTF 能否破 0.118"做了三个实验,全部失败,
+但失败方式把真机瓶颈彻底钉死了:**RTF ~0.12 是该设备 beam3+batch4
+下的热力学终点,只有降低每 token 真实能耗才能再快**。
+
+1. **batch8(库零改动,仅调批量)**:RTF 0.122。开局未降频段
+   0.64~0.69 s/seg(batch4 是 0.73~0.76,快 13%——总步数减半、
+   权重读取摊薄的理论收益都在),但每步瞬时功耗更高,thermal
+   serious 从 58~64 涨到 76,降频更深更久,收益被全部吃回。
+   phys 峰值 2.37GB 无 guard,内存不是障碍,热才是。
+2. **批量 compiled step**(`makeCompiledDecodeStep(crossMask:
+   crossBeamFold:)` + `beamSearchBatch`/`generateBatch` 的
+   `useCompiledStep` 开关,opt-in 默认 false):整步一张图、
+   where-scatter 更新 KV。Mac 10min batch8 25.6s → 30.0s(+17%);
+   真机 RTF 0.118 → 0.144(+22%),**开局未降频段就已慢 12%**——
+   where-scatter 每步全量复制 KV buffer 的流量 + 每组 Tmax 不同
+   触发的重 trace,双端都超过省下的 ~350 次/步派发。文本 42/42
+   逐字一致(实现正确,仅性能不成立)。保留开关,**等 MLX 支持
+   图内原地 scatter 再复测**(与串行 compiled step 的遗留结论合并)。
+3. **温控调速(demo 侧 bang-bang 调速器:serious +100ms/batch、
+   nominal -50ms、上限 1500ms)**:推理时间持平(RTF 0.122),但
+   休眠 619.5s 纯亏,墙钟 +10 分钟;调速器顶到上限后 thermal 依然
+   全程 serious。教训:**系统 thermalState 由累积温度决定,惯性
+   极大,15~20% 的占空比让步对温度无影响**;要真压温度得 ~50%
+   占空比,亏的时间超过降频罚款。代码已回退。
+
+三个实验的共同解读:真机上 decode 的墙钟 ≈ 可持续功耗预算 ÷
+每 token 能耗。batch8/compiled/fp16 隐状态只省开销或抬高瞬时功耗,
+不碰每 token 能耗;fp16 KV(减字节流量)和 beam2(减计算量)有效,
+正是因为它们直接降低了每 token 能耗。
+
 ### 验证
 
 - `FireRedASR2Tests` 17/17(新增 `beamSearchBatchMatchesSerial`:

@@ -108,7 +108,7 @@ final class Transcriber: ObservableObject {
 
     // MARK: - Model management
 
-    func ensureModel(_ kind: DemoModel, beamSize: Int, batchSize: Int = 1) async throws {
+    func ensureModel(_ kind: DemoModel, beamSize: Int, batchSize: Int = 1, useCompiledStep: Bool = false) async throws {
         if loadedModel == kind, model != nil { return }
         unload()
 
@@ -168,8 +168,13 @@ final class Transcriber: ObservableObject {
             await Task.detached { fr.warmUp(beamSize: beamSize) }.value
             if batchSize > 1 {
                 // The batched decode path uses shapes the serial warmup never
-                // touches; its cold Metal pipeline compile costs ~30 s.
-                await Task.detached { fr.warmUpBatch(beamSize: beamSize, segmentCount: batchSize) }.value
+                // touches; its cold Metal pipeline compile costs ~30 s. The
+                // compiled-step graph traces on first use as well.
+                await Task.detached {
+                    fr.warmUpBatch(
+                        beamSize: beamSize, segmentCount: batchSize,
+                        useCompiledStep: useCompiledStep)
+                }.value
             }
             log.log("warmup done")
         }
@@ -240,7 +245,7 @@ final class Transcriber: ObservableObject {
 
     // MARK: - Transcription
 
-    func transcribe(url: URL, kind: DemoModel, beamSize: Int, batchSize: Int = 1) async {
+    func transcribe(url: URL, kind: DemoModel, beamSize: Int, batchSize: Int = 1, useCompiledStep: Bool = false) async {
         guard !isBusy else { return }
         isBusy = true
         defer {
@@ -250,7 +255,7 @@ final class Transcriber: ObservableObject {
         result = ""
         stats = ""
         progress = 0
-        log.log("transcribe start: \(url.lastPathComponent), model=\(kind.rawValue), beam=\(beamSize), batch=\(batchSize)")
+        log.log("transcribe start: \(url.lastPathComponent), model=\(kind.rawValue), beam=\(beamSize), batch=\(batchSize), compiled=\(useCompiledStep)")
         log.log("device: \(AppLogger.deviceInfo())")
 
         // Ask the system for extra time if the user locks the screen or
@@ -266,7 +271,7 @@ final class Transcriber: ObservableObject {
 
         do {
             await probeMLX()
-            try await ensureModel(kind, beamSize: beamSize, batchSize: batchSize)
+            try await ensureModel(kind, beamSize: beamSize, batchSize: batchSize, useCompiledStep: useCompiledStep)
             guard let model else { return }
             logMemory("after model load")
             progress = 0
@@ -400,7 +405,8 @@ final class Transcriber: ObservableObject {
                             if effectiveBatch > 1 {
                                 outputs = await Task.detached {
                                     fireRed.generateBatch(
-                                        audio: group.map(\.element.0), beamSize: beamSize)
+                                        audio: group.map(\.element.0), beamSize: beamSize,
+                                        useCompiledStep: useCompiledStep)
                                 }.value
                             } else {
                                 let single = await Task.detached {

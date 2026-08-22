@@ -9,6 +9,7 @@ func err(_ s: String) {
 }
 
 // longform <model_dir_or_repo> <wav> <out_prefix> [--beam N] [--max-chunk S]
+//   [--batch N] [--compiled]
 //
 // Long-form transcription: Silero VAD segments the audio (sherpa-onnx-style
 // defaults: threshold 0.5, min speech 250 ms, min silence 500 ms, max speech
@@ -22,7 +23,7 @@ func err(_ s: String) {
 
 let args = CommandLine.arguments
 guard args.count >= 4 else {
-    err("usage: longform <model_dir_or_repo> <wav> <out_prefix> [--beam N] [--max-chunk S]")
+    err("usage: longform <model_dir_or_repo> <wav> <out_prefix> [--beam N] [--max-chunk S] [--batch N] [--compiled]")
     exit(1)
 }
 let modelArg = args[1]
@@ -31,6 +32,7 @@ let outPrefix = args[3]
 var beamSize = 3
 var maxChunkS: Float = 20
 var batchSize = 1
+var useCompiledStep = false
 var i = 4
 while i < args.count {
     if args[i] == "--beam", i + 1 < args.count, let n = Int(args[i + 1]) {
@@ -39,6 +41,9 @@ while i < args.count {
     } else if args[i] == "--batch", i + 1 < args.count, let n = Int(args[i + 1]) {
         batchSize = n
         i += 2
+    } else if args[i] == "--compiled" {
+        useCompiledStep = true
+        i += 1
     } else if args[i] == "--max-chunk", i + 1 < args.count, let s = Float(args[i + 1]) {
         maxChunkS = s
         i += 2
@@ -49,14 +54,15 @@ while i < args.count {
 
 do {
     try await run(modelArg: modelArg, wavPath: wavPath, outPrefix: outPrefix,
-                  beamSize: beamSize, maxChunkS: maxChunkS, batchSize: batchSize)
+                  beamSize: beamSize, maxChunkS: maxChunkS, batchSize: batchSize,
+                  useCompiledStep: useCompiledStep)
 } catch {
     err("FATAL: \(error)")
     exit(1)
 }
 
 func run(modelArg: String, wavPath: String, outPrefix: String,
-         beamSize: Int, maxChunkS: Float, batchSize: Int) async throws {
+         beamSize: Int, maxChunkS: Float, batchSize: Int, useCompiledStep: Bool) async throws {
     let fm = FileManager.default
 
     var isDir: ObjCBool = false
@@ -133,7 +139,9 @@ func run(modelArg: String, wavPath: String, outPrefix: String,
             let groupEnd = min(groupStart + batchSize, indexed.count)
             let group = indexed[groupStart..<groupEnd]
             let start = CFAbsoluteTimeGetCurrent()
-            let outs = frModel.generateBatch(audio: group.map(\.element.0), beamSize: beamSize)
+            let outs = frModel.generateBatch(
+                audio: group.map(\.element.0), beamSize: beamSize,
+                useCompiledStep: useCompiledStep)
             totalInfer += CFAbsoluteTimeGetCurrent() - start
             for (entry, out) in zip(group, outs) { outputsByIndex[entry.offset] = out }
             groupStart = groupEnd

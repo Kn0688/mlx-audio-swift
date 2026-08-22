@@ -889,15 +889,27 @@ final class FireRedASR2TransformerDecoder: Module {
     /// - `arrays[4 + 2*nLayers + i]` / `arrays[4 + 3*nLayers + i]`: per-layer
     ///   cross-attn K/V `[B, nHead, Tenc, dK]`
     ///
+    /// `crossMask` / `crossBeamFold` are the batched beam search's additive
+    /// cross-attention mask and beam folding (see
+    /// ``FireRedASR2DecoderMultiHeadAttention/attend(queries:keys:values:mask:additiveMask:beamFold:)``);
+    /// both are graph constants — captured at trace time, one copy per
+    /// traced shape.
+    ///
     /// Outputs: `[logits, keys0..., values0...]` (1 + 2 * nLayers arrays);
     /// the updated K/V are full new buffers produced by the where-scatter.
     ///
     /// The graph is traced on the first call and re-traced whenever an input
     /// shape changes (i.e. once per audio, since capacity/Tenc/beam derive
     /// from the encoder length).
-    func makeCompiledDecodeStep() -> @Sendable ([MLXArray]) -> [MLXArray] {
+    func makeCompiledDecodeStep(
+        crossMask: MLXArray? = nil,
+        crossBeamFold: Int = 1
+    ) -> @Sendable ([MLXArray]) -> [MLXArray] {
         let header = compiledStepHeaderCount
         let n = nLayers
+        // Same rule as decodeOneStepBuffered: fp16 hidden states only with
+        // quantized weights (MLX matmul requires matching dtypes).
+        let fp16Hidden = layerStack.allSatisfy { $0.selfAttn.wQkv is QuantizedLinear }
         return compile { [self] arrays in
             let token = arrays[0]
             let peRow = arrays[1]
@@ -905,6 +917,7 @@ final class FireRedASR2TransformerDecoder: Module {
             let attnMask = arrays[3]
 
             var hiddenStates = tgtWordEmb(token) * MLXArray(scale) + peRow
+            if fp16Hidden { hiddenStates = hiddenStates.asType(.float16) }
             var updatedKeys: [MLXArray] = []
             var updatedValues: [MLXArray] = []
             updatedKeys.reserveCapacity(n)
@@ -935,12 +948,15 @@ final class FireRedASR2TransformerDecoder: Module {
                 y = y + layer.crossAttn.attend(
                     queries: layer.crossAttn.projectQueries(layer.crossAttnNorm(y)),
                     keys: crossKeys,
-                    values: crossValues
+                    values: crossValues,
+                    additiveMask: crossMask,
+                    beamFold: crossBeamFold
                 )
                 y = y + layer.mlp(layer.mlpNorm(y))
                 hiddenStates = y
             }
 
+            if fp16Hidden { hiddenStates = hiddenStates.asType(.float32) }
             hiddenStates = layerNormOut(hiddenStates)
             let logits = tgtWordPrj(hiddenStates[0..., (-1)..., 0...].squeezed(axis: 1))
             return [logits] + updatedKeys + updatedValues
@@ -1258,6 +1274,11 @@ final class FireRedASR2TransformerDecoder: Module {
     ///   - maxLens: Optional per-segment decode caps; entries <= 0 derive the
     ///     cap from the segment's valid frame count (same heuristic as the
     ///     single-segment path).
+    ///   - useCompiledStep: Run each decode step as one compiled graph
+    ///     instead of ~350 individually dispatched kernels. Opt-in: on Mac
+    ///     the where-scatter over the full KV capacity offsets the dispatch
+    ///     savings, but the trade-off may differ on device. Falls back to
+    ///     the buffer path if the compiled call ever fails.
     /// - Returns: Per-segment (sequence, confidences), SOS stripped.
     func beamSearchBatch(
         encoderOutput: MLXArray,
@@ -1266,7 +1287,8 @@ final class FireRedASR2TransformerDecoder: Module {
         maxLens: [Int] = [],
         softmaxSmoothing: Float = 1.25,
         lengthPenalty: Float = 0.6,
-        eosPenalty: Float = 1.0
+        eosPenalty: Float = 1.0,
+        useCompiledStep: Bool = false
     ) -> [(sequence: [Int32], confidences: [Float])] {
         let segmentCount = encoderOutput.shape[0]
         let beamCount = max(1, beamSize)
@@ -1317,6 +1339,27 @@ final class FireRedASR2TransformerDecoder: Module {
         let smoothingArray = MLXArray(softmaxSmoothing)
         let eosPenaltyArray = MLXArray(eosPenalty)
 
+        // Compiled decode step: the whole step runs as one graph (see
+        // beamSearch for the full rationale). The cross mask is a graph
+        // constant; beams are folded into the query sequence axis inside
+        // the graph via crossBeamFold. Falls back to the buffer path if
+        // the compiled call ever fails.
+        let capacity = maxDecode + 1
+        let compiledStep = useCompiledStep
+            ? makeCompiledDecodeStep(crossMask: crossMask, crossBeamFold: beamCount)
+            : nil
+        var compiledStepActive = compiledStep != nil
+        var writeMaskAll: MLXArray?
+        var attnMaskAll: MLXArray?
+        if compiledStepActive {
+            let positions = MLXArray((0..<capacity).map(Int32.init))
+            let row = positions.expandedDimensions(axis: 1)
+            let col = positions.expandedDimensions(axis: 0)
+            writeMaskAll = (row .== col)
+            attnMaskAll = (row .>= col)
+            eval(writeMaskAll!, attnMaskAll!)
+        }
+
         struct Candidate {
             let totalScore: Float
             let beamIndex: Int
@@ -1325,14 +1368,43 @@ final class FireRedASR2TransformerDecoder: Module {
         }
 
         for step in 0..<maxDecode {
-            let logits = decodeOneStepBuffered(
-                stepToken,
-                crossKV: crossKV,
-                cache: &caches,
-                offset: step,
-                crossMask: crossMask,
-                crossBeamFold: beamCount
-            )
+            let logits: MLXArray
+            if compiledStepActive, let compiledStep, let writeMaskAll, let attnMaskAll {
+                let peRow = positionalEncoding(length: 1, offset: step)
+                let writeMask = writeMaskAll[step].reshaped([1, 1, capacity, 1])
+                let attnMask = attnMaskAll[step].reshaped([1, 1, capacity])
+                if let compiledLogits = decodeOneStepCompiled(
+                    stepToken,
+                    crossKV: crossKV,
+                    cache: &caches,
+                    peRow: peRow,
+                    writeMask: writeMask,
+                    attnMask: attnMask,
+                    compiledStep: compiledStep
+                ) {
+                    logits = compiledLogits
+                } else {
+                    // Compiled call failed; use the buffer path from here on.
+                    compiledStepActive = false
+                    logits = decodeOneStepBuffered(
+                        stepToken,
+                        crossKV: crossKV,
+                        cache: &caches,
+                        offset: step,
+                        crossMask: crossMask,
+                        crossBeamFold: beamCount
+                    )
+                }
+            } else {
+                logits = decodeOneStepBuffered(
+                    stepToken,
+                    crossKV: crossKV,
+                    cache: &caches,
+                    offset: step,
+                    crossMask: crossMask,
+                    crossBeamFold: beamCount
+                )
+            }
 
             var stepScores = logSoftmax(logits / smoothingArray, axis: -1)
             if eosPenalty != 1.0 {
@@ -1705,7 +1777,8 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         lengthPenalty: Float = 0.6,
         eosPenalty: Float = 1.0,
         maxLen: Int = 0,
-        language: String? = nil
+        language: String? = nil,
+        useCompiledStep: Bool = false
     ) -> [STTOutput] {
         let startTime = CFAbsoluteTimeGetCurrent()
         guard !segments.isEmpty else { return [] }
@@ -1748,7 +1821,8 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             maxLens: segments.map { _ in maxLen },
             softmaxSmoothing: softmaxSmoothing,
             lengthPenalty: lengthPenalty,
-            eosPenalty: eosPenalty
+            eosPenalty: eosPenalty,
+            useCompiledStep: useCompiledStep
         )
 
         return results.map { sequence, confidenceScores in
@@ -1809,7 +1883,7 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
     /// (PSO) compilation is expensive (~30 s on Mac for a cold 10-segment
     /// batch). GEMM kernel selection depends on the row count's alignment
     /// class, so pass the same `segmentCount` you plan to batch with.
-    public func warmUpBatch(beamSize: Int = 3, segmentCount: Int = 4) {
+    public func warmUpBatch(beamSize: Int = 3, segmentCount: Int = 4, useCompiledStep: Bool = false) {
         var dummies: [MLXArray] = []
         for index in 0..<max(segmentCount, 2) {
             // Varying lengths exercise both the padding mask and the
@@ -1818,7 +1892,7 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             dummies.append(MLXRandom.normal([samples]) * MLXArray(Float(0.01)))
         }
         eval(dummies)
-        _ = generateBatch(audio: dummies, beamSize: beamSize)
+        _ = generateBatch(audio: dummies, beamSize: beamSize, useCompiledStep: useCompiledStep)
     }
 
     public func generateStream(

@@ -9,6 +9,9 @@ struct ContentView: View {
     @State private var selectedModel: DemoModel = .fireRed
     @State private var beamSize = 3
     @State private var batchSize = 4
+    // 真机/Mac 双端实测 compiled step 均为净损(where-scatter 全量复制
+    // KV 的流量 > 省下的派发开销),默认关;MLX 支持图内原地 scatter 后复测
+    @State private var useCompiledStep = false
     @State private var audioURL: URL?
     @State private var showImporter = false
     @State private var showPermissionAlert = false
@@ -30,6 +33,8 @@ struct ContentView: View {
                     Stepper("Beam size: \(beamSize)", value: $beamSize, in: 1 ... 5)
                     // 1 = 逐段串行; >1 = 批量 decode(FireRed 专有,其余模型忽略)
                     Stepper("批量大小: \(batchSize)", value: $batchSize, in: 1 ... 16)
+                    // 整步 decode 编译成一张图,省逐 kernel 派发;失败自动回退
+                    Toggle("编译步进 (compiled step)", isOn: $useCompiledStep)
                 }
 
                 // MARK: Audio source
@@ -220,7 +225,8 @@ struct ContentView: View {
         AppLogger.shared.log("tap 开始转写: \(audioURL.lastPathComponent), model=\(selectedModel.rawValue)")
         Task {
             await transcriber.transcribe(
-                url: audioURL, kind: selectedModel, beamSize: beamSize, batchSize: batchSize)
+                url: audioURL, kind: selectedModel, beamSize: beamSize, batchSize: batchSize,
+                useCompiledStep: useCompiledStep)
         }
     }
 
