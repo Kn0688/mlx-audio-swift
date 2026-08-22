@@ -1485,6 +1485,66 @@ TIMING-BATCH 输出 + demo 每批 `batch start`/`batch split` 日志和
 **至此 FireRedASR2 的优化空间已基本穷尽**,RTF 0.118 为终点;
 剩余理论空间在 MLX 内核侧(图内原地 scatter、宽 M 量化 GEMM)。
 
+### 增补7:图内原地 scatter(捐赠覆盖)——机制打通,真机持平,优化线收官(2026-08-22)
+
+第六节候选 1 的后续:compiled step 的 KV 更新从 `where(writeMask,…)`
+(可融合但每步全量读写 cache,真机 RTF 0.144 反而最慢)改为
+`sliceUpdateDynamic`(动态 scatter,只写一行),并给 MLX 加了捐赠
+覆盖使 scatter 在 compiled 图内原地写。
+
+**MLX 侧改动(四个仓库,均未上游化)**:
+
+- `mlx`(fork 分支 `inplace-scatter-v0311`,基于 v0.31.1——mlx-swift
+  0.31.4 的 Cmlx 子模块实际版本):`ArrayDesc` 加 `donatable` 标志,
+  `is_donatable()` 改为 `flag || (use_count==1 && data.use_count==1)`。
+  机理:eager 下 `slice_update` 在 buffer 引用计数为 1 时本就原地写
+  (`DynamicSliceUpdate::eval_gpu` 的 `copy_gpu` 捐赠后零拷贝,只剩
+  `copy_gpu_inplace` 写更新行);compiled 图里 Swift 侧与图各持一引用
+  → count≥2 → 全量复制。flag 就是覆盖这个判断。
+- `mlx-c`:`mlx_array_set_donatable()`;`mlx-swift`:
+  `MLXArray.setDonatable(_:)` + `sliceUpdateDynamic(_:_:start:axes:)`
+  (包 `mlx_slice_update_dynamic`)。模型每步对 cache buffer 重设
+  flag(图返回新 array,flag 会丢)。
+- 主项目 `Package.swift` 临时指向本地 `../mlx-swift` 做验证;
+  验证结束后全部回退(见本节末结论)。
+
+**验证**:`compiledStepWritesCacheInPlace` 单测直接证明图内原地写
+(留原 buffer 引用,compiled step 后原 buffer 内容被更新);
+Mac 10min longform 文本与基线逐字一致;iOS demo 构建通过。
+
+**真机 A/B**(iPhone,3h48 中文,beam3+batch4):
+
+| 路径 | RTF | enc | dec | phys 峰值 |
+|---|---|---|---|---|
+| buffer(compiled=off) | 0.135 | 562s | 1271s | ~2072MB |
+| 捐赠 compiled | 0.117 | 490s | 1088s | ~2081MB |
+
+粗看 -13%,但 encoder 两次跑的是同一份代码也差了 13%(第一次
+紧接着重负载跑,热积累更深)——用 enc 做热状态归一化后 dec 真实
+差距仅 ~2%,**判定持平**。内存无额外占用。
+
+**为什么持平 + 为什么不再往下做**:
+
+- 捐赠生效后带宽已不是瓶颈,剩余成本是 32 个不可融合的
+  `DynamicSliceUpdate` dispatch/步。但真机三组数据说明 dispatch
+  不是瓶颈:where 版 compiled(0 次 scatter dispatch)最慢、
+  捐赠版(32 次)≈ buffer 路径(每步上百次 eager dispatch)——
+  dispatch 从上百降到 ~40 都没收益,再砍 32→2 预期 ≈ 0。
+- 堆叠 KV cache(16 层并为 2 个 tensor,scatter 32→2)被数据依赖
+  堵死:第 i 层自注意力必须 attend 到当前步刚写入的 K/V(因果
+  注意力含当前位置),写入没法推迟到循环末尾合并;改 "cache 掩掉
+  当前行 + 当前行修正" 的精确合并需要 LSE(SDPA 不返回),手写
+  softmax 每层 dispatch 从 3 涨到 ~6,净亏。
+- MLX 融合 pass(`compile.cpp` 只融 unary/binary/ternary/broadcast
+  且要求同 shape)支持 scatter 汇点是编译器级手术,收益上限同为
+  ~0。
+
+结论:FireRedASR2 优化线就此收官,**捐赠/compiled 相关代码已全部
+回退,依赖回到官方 mlx-swift,不维护 MLX 分支**(compiled step 保持
+HEAD 上原有的 where-scatter opt-in 版本)。MLX/mlx-c/mlx-swift 的
+补丁仅留在本地 fork 备查,如未来上游化了 `slice_update` 的图内捐赠
+再考虑重新启用。
+
 ### 验证
 
 - `FireRedASR2Tests` 17/17(新增 `beamSearchBatchMatchesSerial`:
