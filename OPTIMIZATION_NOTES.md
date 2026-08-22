@@ -1450,6 +1450,41 @@ conv 岛 fp32 → 31.6s(岛间 cast 更亏);仅 attention fp16 → 15.2s
 结论:encoder 优化只剩**批量**(结构性摊薄,不赌内核)一条路,
 风险中(conformer padding mask,参考十一节 Parakeet)。
 
+### 增补6:encoder 批量实验——双端零收益,已回退(次日)
+
+增补5 断定"encoder 只剩批量一条路",做完验证后是**负结果**:
+
+实现:encoder 加 padding mask(self-attention 掩 padding key +
+depthwise conv 前清零 padding 位;subsampling 是纯 valid conv,有效
+前缀与批量行同源;输出长度闭式公式),`generateBatch` 改一次批量
+前向。parity 完全正确(tiny 模型 allclose<1e-4,Mac 10min 真实模型
+42/42 逐字一致)。
+
+性能:
+- **Mac**:encoder 9.27s→10.30s(+11%,总 28.0→30.0s)。dispatch
+  节省(Mac CPU 快,~1ms/段)抵不过宽 M int8 qmm 效率损失 + 4 倍
+  relShift/注意力中间带宽——与增补5 fp16 的失败同根。
+- **真机**(iPhone,3h48/1732 段,batch4):enc 489s(≈0.28s/段),
+  与逐段编码估算持平;RTF 0.120 vs 基线 0.118(噪声内)。**"真机
+  encoder 是 dispatch 瓶颈"的假设被证伪**:encoder 在真机同样是
+  算力/带宽瓶颈,批量不减 FLOPs。
+- **事故**:首版真机跑到 segment 103 闪退(jetsam,无 ips)。排查:
+  Mac 全长复现两次干净跑完、峰值 RSS 1635MB 平坦,排除代码 bug;
+  4×20s 批量编码的 fp32 中间矩阵(matrixBD [4,20,500,999]≈160MB +
+  relShift 拷贝等)瞬时 ~0.5GB,叠加常驻 ~2.0GB 顶过 jetsam 线
+  (历史数据:1.97GB 峰值能活,~2.0GB+尖峰被杀)。加 4096 帧编码
+  子批预算(长组拆 2+2)后全程跑完(phys 1743-2075MB),但子批把
+  dispatch 收益又砍掉一半——两头落空。
+
+结论:encoder 优化在 MLX 现有内核下**没有可行的加速路径**
+(fp16 净亏见增补5,批量零收益见本节),代码已全部回退,encoder
+维持逐段 fp32。保留的产出:`generateBatch` 的 `lastBatchTiming`
+(每批 fbank/pad/encoder/decode 墙钟)+ `FIRERED_TIMING` 的
+TIMING-BATCH 输出 + demo 每批 `batch start`/`batch split` 日志和
+2100MB mem guard(原 3000,高于实际 jetsam 线形同虚设)。
+**至此 FireRedASR2 的优化空间已基本穷尽**,RTF 0.118 为终点;
+剩余理论空间在 MLX 内核侧(图内原地 scatter、宽 M 量化 GEMM)。
+
 ### 验证
 
 - `FireRedASR2Tests` 17/17(新增 `beamSearchBatchMatchesSerial`:

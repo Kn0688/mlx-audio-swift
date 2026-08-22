@@ -1601,8 +1601,23 @@ private final class FireRedASR2CMVNStats {
     var istd: MLXArray?
 }
 
+/// Wall-clock breakdown of the most recent `generateBatch` call. Always
+/// recorded (a handful of `CFAbsoluteTimeGetCurrent` calls per batch,
+/// negligible), so callers without access to stderr — e.g. an iOS app —
+/// can log where batch time goes.
+public struct FireRedASR2BatchTiming: Sendable {
+    public let segmentCount: Int
+    public let fbank: Double
+    public let pad: Double
+    public let encoder: Double
+    public let decode: Double
+}
+
 public final class FireRedASR2Model: Module, STTGenerationModel {
     public let config: FireRedASR2Config
+
+    /// Timing breakdown of the most recent `generateBatch` call.
+    public private(set) var lastBatchTiming: FireRedASR2BatchTiming?
 
     @ModuleInfo(key: "encoder") var encoder: FireRedASR2Encoder
     @ModuleInfo(key: "decoder") var decoder: FireRedASR2TransformerDecoder
@@ -1781,6 +1796,7 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         useCompiledStep: Bool = false
     ) -> [STTOutput] {
         let startTime = CFAbsoluteTimeGetCurrent()
+        let timingEnabled = ProcessInfo.processInfo.environment["FIRERED_TIMING"] == "1"
         guard !segments.isEmpty else { return [] }
         if segments.count == 1 {
             return [generate(
@@ -1790,19 +1806,27 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         }
 
         // Per-segment encode (unpadded, so no encoder mask needed).
+        var fbankSecs = 0.0
+        var encoderSecs = 0.0
         var encoderOutputs: [MLXArray] = []
         encoderOutputs.reserveCapacity(segments.count)
         for segment in segments {
+            let t0 = CFAbsoluteTimeGetCurrent()
             var features = FireRedASR2Audio.extractFbank(segment)
             if let cmvnMeans, let cmvnIstd {
                 features = FireRedASR2Audio.applyCMVN(features, means: cmvnMeans, istd: cmvnIstd)
             }
+            let t1 = CFAbsoluteTimeGetCurrent()
             let output = encoder(features.expandedDimensions(axis: 0))
             eval(output)
+            let t2 = CFAbsoluteTimeGetCurrent()
+            fbankSecs += t1 - t0
+            encoderSecs += t2 - t1
             encoderOutputs.append(output)
         }
 
         // Pad to a common frame count and build the cross-attention mask.
+        let padStart = CFAbsoluteTimeGetCurrent()
         let dModel = encoderOutputs[0].shape[2]
         let maxFrames = encoderOutputs.map { $0.shape[1] }.max() ?? 0
         var padded = MLXArray.zeros([segments.count, maxFrames, dModel], type: Float.self)
@@ -1813,7 +1837,9 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             validMask[index, 0..<frames] = MLXArray(true)
         }
         eval(padded, validMask)
+        let padSecs = CFAbsoluteTimeGetCurrent() - padStart
 
+        let decodeStart = CFAbsoluteTimeGetCurrent()
         let results = decoder.beamSearchBatch(
             encoderOutput: padded,
             validMask: validMask,
@@ -1824,6 +1850,16 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             eosPenalty: eosPenalty,
             useCompiledStep: useCompiledStep
         )
+        let decodeSecs = CFAbsoluteTimeGetCurrent() - decodeStart
+        lastBatchTiming = FireRedASR2BatchTiming(
+            segmentCount: segments.count,
+            fbank: fbankSecs, pad: padSecs, encoder: encoderSecs, decode: decodeSecs)
+        if timingEnabled {
+            let line = String(
+                format: "TIMING-BATCH n=%d fbank=%.3f encoder=%.3f pad=%.3f decode=%.3f",
+                segments.count, fbankSecs, encoderSecs, padSecs, decodeSecs)
+            FileHandle.standardError.write((line + "\n").data(using: .utf8)!)
+        }
 
         return results.map { sequence, confidenceScores in
             let trimmedSequence: [Int32]

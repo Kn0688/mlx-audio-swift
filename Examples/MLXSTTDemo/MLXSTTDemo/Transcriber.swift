@@ -392,22 +392,32 @@ final class Transcriber: ObservableObject {
                         while groupStart < indexed.count {
                             let groupEnd = min(groupStart + batchSize, indexed.count)
                             let group = indexed[groupStart..<groupEnd]
-                            // Memory guard: a batch of N 20s segments holds
-                            // ~N x 330 MB of KV cache; fall back to serial if
-                            // the footprint is already high.
+                            // Memory guard: fall back to serial if the
+                            // footprint is already high. Threshold ~2.1GB:
+                            // a run died silently (jetsam, no .ips) at
+                            // phys 2.03GB + in-batch transient, while
+                            // 1.97GB peaks have survived.
+                            let physNow = Self.physFootprintMB()
                             var effectiveBatch = group.count
-                            if Self.physFootprintMB() > 3000, group.count > 1 {
+                            if physNow > 2100, group.count > 1 {
                                 effectiveBatch = 1
-                                log.log("mem guard: phys > 3000MB, batch->serial")
+                                log.log("mem guard: phys \(physNow)MB > 2100MB, batch->serial")
                             }
+                            log.log(String(
+                                format: "batch start: %d segs (max %.1fs), phys=%dMB",
+                                group.count,
+                                Double(group.map(\.element.0.shape[0]).max() ?? 0) / Double(sr),
+                                physNow))
                             let tBatch = CFAbsoluteTimeGetCurrent()
                             let outputs: [STTOutput]
+                            var batchTiming: FireRedASR2BatchTiming?
                             if effectiveBatch > 1 {
                                 outputs = await Task.detached {
                                     fireRed.generateBatch(
                                         audio: group.map(\.element.0), beamSize: beamSize,
                                         useCompiledStep: useCompiledStep)
                                 }.value
+                                batchTiming = fireRed.lastBatchTiming
                             } else {
                                 let single = await Task.detached {
                                     fireRed.generate(audio: group.first!.element.0, beamSize: beamSize)
@@ -416,6 +426,11 @@ final class Transcriber: ObservableObject {
                             }
                             let batchSecs = CFAbsoluteTimeGetCurrent() - tBatch
                             inferSecs += batchSecs
+                            if let batchTiming {
+                                log.log(String(
+                                    format: "batch split: enc=%.2fs dec=%.2fs",
+                                    batchTiming.encoder, batchTiming.decode))
+                            }
                             // Buffer by original segment index; flushed in
                             // chronological order after the slice's groups
                             // are all decoded.
