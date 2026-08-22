@@ -1429,6 +1429,27 @@ KV 版的 0.118 在降频噪声内持平,开局未降频段 0.76 vs 0.74 s/seg
 不碰每 token 能耗;fp16 KV(减字节流量)和 beam2(减计算量)有效,
 正是因为它们直接降低了每 token 能耗。
 
+### 增补5:encoder fp16 实验——MLX fp16 量化 GEMM 宽矩阵净亏(同日)
+
+背景:decode 优化到 0.118 后,encoder(Mac 串行实测 13.4s/10min,
+占 27%;批量管线里占比过半,且真机上每段 ~0.3-0.5s)成为最大剩余项。
+encoder 权重是 int8 量化(QuantizedLinear),理论上可像 decoder 一样
+让 fp16 激活贯穿(反量化直接出 fp16、ALU 翻倍、带宽减半)。
+
+做法与结果(Mac,10min):加载时把 encoder 非量化 fp32 参数
+(LN/位置偏置/Linear bias;量化 scales 与 conv 权重保留 fp32)预转
+fp16,激活链修 dtype(0.5 标量、relShift 零垫、padRight、posEmb)。
+**文本 42/42 逐字一致**,但 encoder 13.4s → 23.5s(+75%)。分诊:
+conv 岛 fp32 → 31.6s(岛间 cast 更亏);仅 attention fp16 → 15.2s
+(+13%)。**每个模块的 fp16 都是净亏**——MLX int8→fp16 反量化 GEMM
+在宽矩阵(M≈帧数 2000)上全面慢于 fp32 qmm;decoder fp16 胜在
+瘦矩阵(M≤24),两者是不同内核路径。且 encoder 权重每段只读一次
+(~6ms),本来就不是带宽瓶颈而是 ALU 瓶颈,fp16 的唯一卖点就是
+内核吞吐,内核不行则满盘皆输。代码已全部回退。
+
+结论:encoder 优化只剩**批量**(结构性摊薄,不赌内核)一条路,
+风险中(conformer padding mask,参考十一节 Parakeet)。
+
 ### 验证
 
 - `FireRedASR2Tests` 17/17(新增 `beamSearchBatchMatchesSerial`:
