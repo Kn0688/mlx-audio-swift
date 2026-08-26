@@ -1553,3 +1553,55 @@ HEAD 上原有的 where-scatter opt-in 版本)。MLX/mlx-c/mlx-swift 的
 - demo iOS BUILD SUCCEEDED;真机 2min 顺序正确,3h48 全量对齐 ONNX
   参考(归一化长度 101.6%,19 点抽样 15 个严格单调对齐,其余 4 个
   为解码措辞差异)。
+
+## 十八、可上游化的 PR 清单(按优先级,2026-08-26)
+
+从本 fork 已落地的改动里筛出对上游(Blaizzy/mlx-audio-swift)有价值、
+可独立成 PR 的项。共同前提:**先 fetch 上游 main 确认没有等价改动**,
+rebase 后按 `CONTRIBUTING.md`(原子 PR、带测试、签名 commit)拆分提交;
+本分支是 Swift 6.1 降级版(dfb8cf6),PR 时要回到上游的 tools-version。
+
+### P0 —— 正确性修复(最该提,零争议)
+
+1. **FireRedASR2 beam search topK 索引 bug**(a967447 + 0fb6116):
+   beam>1 时候选索引展平后广播到所有行、不随行绑定,导致候选错配。
+   真 bug,修复小,附单测。上游若还没修,这是最高价值 PR。
+2. **fbank int16 缩放修正**(fe1e997):FireRedASR2/SenseVoice 无条件
+   按 int16 量程缩放输入,与参考实现对齐。
+
+### P1 —— 自包含的性能收益(带测试,数值已验证逐字一致)
+
+3. **FireRedASR2 decode 2.6x**(a967447 主体):首轮优化全集。
+4. **KV buffer 预分配**(728db95):干掉每步 concat 的 O(N²) 拷贝,
+   beam search 通用模式。
+5. **段间批量 decode**(18711bf,批内按长度排序 + 每段独立 cap):
+   真机 RTF 0.209→0.165;`beamSearchBatchMatchesSerial` 单测可直接带过去。
+6. **cross-KV 按 beam 共享 + decoder fp16 路径**(a241bc4):
+   encoder 输出只投影一次;beam3 省 2/3 cross 投影。
+7. **self-attn QKV 融合为单次 matmul**(6440829):小而干净。
+8. **Parakeet/Nemo:mel 窗/滤波器缓存、PE 向量化、CTC decode 同步修复**
+   (8e7edf7)+ **段间批处理**(十五节,decode -34%)。
+9. **Silero VAD 批量 + compile() 步进 + gather 取窗**(98c0525):
+   VAD ~2x,与具体 ASR 模型无关,通用性最好。
+10. **Whisper:抑制 mask 预计算 + 混合精度量化加载 + KV buffer**
+    (ab2f357 + 49ca656 + 05bb684):~15%,注意 05bb684 记录的
+    30s 零垫是 load-bearing,PR 描述里要写清楚。
+
+### P2 —— 工具与体验(价值明确但 upstream 维护意愿待确认)
+
+11. **量化加载 + export/quantize/bench 工具**(94ce3a3、
+    tools/firered-export、whisper-export、parakeet-export)。
+12. **`warmUp()`**(23e777e):吸收首段 JIT/编译开销,API 小。
+13. **model_type 回退推断**(1695aae):无法识别的 model_type 按
+    repo 名推断,小 feature。
+14. **模型无关的 longform 转写工具**(0991ff2,VAD 切分 + 逐段解码)。
+
+### 不建议提的
+
+- **compiled decode step**(32acd78/aedffbf):真机实测负收益
+  (第十节、增补7),留在 fork 里 opt-in 即可,提了也是噪音。
+- **encoder fp16 / encoder 批量 / 捐赠 scatter**:均已回退,
+  负结果本身可以在相关 issue 里评论分享,不必成 PR。
+- **MLXSTTDemo**(eaf4a3c):重度定制(日志落盘、mem guard、
+  hf-mirror 等),更像 fork 私产;若上游想要示例应用再另说。
+- **LEARNING_*.md / 本优化文档**:个人学习材料,不进上游。
