@@ -1,0 +1,5 @@
+torch
+safetensors
+pyyaml
+numpy
+sherpa-onnx

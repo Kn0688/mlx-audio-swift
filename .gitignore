@@ -20,6 +20,10 @@ xcuserdata/*
 .xcode_derived/
 default.profraw
 scripts/
+!tools/punct-export/scripts/
 .tmp/
 audit-repo/
 /scratchpad
+tools/punct-export/.venv/
+tools/punct-export/src/
+tools/punct-export/out/
