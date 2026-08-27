@@ -32,6 +32,8 @@ targets:
         product: MLXAudioCore
       - package: mlx-audio-swift
         product: MLXAudioVAD
+      - package: mlx-audio-swift
+        product: MLXAudioPunct
       - package: swift-huggingface
         product: HuggingFace
     settings:

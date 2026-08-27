@@ -3,6 +3,7 @@ import HuggingFace
 import MLX
 import MLXAudioCore
 import UIKit
+@preconcurrency import MLXAudioPunct
 @preconcurrency import MLXAudioSTT
 @preconcurrency import MLXAudioVAD
 
@@ -79,8 +80,13 @@ final class Transcriber: ObservableObject {
     @Published private(set) var isBusy = false
     @Published private(set) var loadedModel: DemoModel?
 
+    /// 标点恢复开关:整段转写完成后,用 CT-Transformer 标点模型对最终
+    /// 结果文本过一遍。模型加载失败时优雅降级为原文。
+    @Published var punctuationEnabled = true
+
     private var model: (any STTGenerationModel)?
     private var vad: SileroVAD?
+    private var punctModel: CTTransformerPunctModel?
 
     private var log: AppLogger { AppLogger.shared }
 
@@ -508,7 +514,23 @@ final class Transcriber: ObservableObject {
                 return
             }
 
-            result = texts.joined(separator: kind.joinSeparator)
+            var finalText = texts.joined(separator: kind.joinSeparator)
+            // 标点恢复:只作用于最终结果文本,不动中间分段/写文件逻辑。
+            // SenseVoice/Parakeet/FireRedASR 的输出本身可能带部分标点——
+            // 标点模型把已有标点当普通 token 处理,预测结果一般仍合理,
+            // 所以不做额外预处理,开关开着就整段过一遍。
+            if punctuationEnabled, let punct = await loadPunct() {
+                step("标点恢复…")
+                let tPunct = CFAbsoluteTimeGetCurrent()
+                // 同步 MLX 推理,放后台线程避免卡住 UI。
+                let boxed = await Task.detached { Box(punct.addPunctuation(finalText)) }.value
+                finalText = boxed.value
+                log.log(String(format: "punctuation done in %.2f s", CFAbsoluteTimeGetCurrent() - tPunct))
+                // 标点版全文也追加进 transcript 文件(原文分段已在上方逐段
+                // 写入),降级/关闭时不追加。
+                appendTranscript("\n===== 标点版全文 =====\n" + finalText)
+            }
+            result = finalText
             stats = String(
                 format: "音频 %.1f s | %d 段 | 推理 %.1f s | RTF %.3f",
                 totalSecs, segmentCount, inferSecs, inferSecs / max(totalSecs, 0.001)
@@ -546,6 +568,25 @@ final class Transcriber: ObservableObject {
             index, output.1 + output.2 + tReturn, output.1, output.2, tReturn, output.0.text.count
         ))
         return (output.0.text.trimmingCharacters(in: .whitespacesAndNewlines), output.2)
+    }
+
+    /// 惰性加载 CT-Transformer 标点模型。任何失败(repo 尚未发布、
+    /// 无网络等)只记日志并返回 nil —— 转写结果保留原文,优雅降级。
+    private func loadPunct() async -> CTTransformerPunctModel? {
+        if let punctModel { return punctModel }
+        step("下载/加载标点模型…")
+        do {
+            let model = try await Task.detached {
+                Box(try await CTTransformerPunctModel.fromPretrained(
+                    "Kn90688/mlx-punc-ct-transformer-int8"))
+            }.value.value
+            punctModel = model
+            log.log("punctuation model loaded")
+            return model
+        } catch {
+            log.log("punctuation model unavailable: \(String(reflecting: error)); keeping raw text")
+            return nil
+        }
     }
 
     private func loadVAD() async throws -> SileroVAD {
