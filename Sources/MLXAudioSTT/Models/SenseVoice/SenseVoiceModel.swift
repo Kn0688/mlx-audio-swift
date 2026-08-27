@@ -383,6 +383,11 @@ public final class SenseVoiceModel: Module, STTGenerationModel {
         let (textnormQuery, inputQuery) = buildQuery(batchSize: batch, language: language, useITN: useITN)
         var speech = MLX.concatenated([textnormQuery, feats], axis: 1)
         speech = MLX.concatenated([inputQuery, speech], axis: 1)
+        // Follow the weight dtype: fp16-converted weights need fp16
+        // activations end-to-end (fbank/CMVN stay in fp32 upstream).
+        if ctcLo.weight.dtype == .float16, speech.dtype != .float16 {
+            speech = speech.asType(.float16)
+        }
 
         let encoderOut = encoder(speech)
         let logits = ctcLo(encoderOut)
@@ -534,6 +539,7 @@ public final class SenseVoiceModel: Module, STTGenerationModel {
         let configURL = modelDirectory.appendingPathComponent("config.json")
         let configData = try Data(contentsOf: configURL)
         let config = try JSONDecoder().decode(SenseVoiceConfig.self, from: configData)
+        let quantConfig = try? JSONDecoder().decode(SenseVoiceQuantizationConfig.self, from: configData)
         let model = SenseVoiceModel(config)
 
         let files = try FileManager.default.contentsOfDirectory(
@@ -550,8 +556,19 @@ public final class SenseVoiceModel: Module, STTGenerationModel {
             weights.merge(shard) { _, new in new }
         }
 
+        let sanitized = sanitize(weights: weights)
+
+        // Instantiate QuantizedLinear only for layers whose checkpoint carries
+        // quantized weights (`<path>.scales`), leaving everything else untouched.
+        if let quantization = quantConfig?.quantization {
+            quantize(model: model) { path, _ in
+                guard sanitized["\(path).scales"] != nil else { return nil }
+                return (groupSize: quantization.groupSize, bits: quantization.bits, mode: .affine)
+            }
+        }
+
         try model.update(
-            parameters: ModuleParameters.unflattened(sanitize(weights: weights)),
+            parameters: ModuleParameters.unflattened(sanitized),
             verify: .all
         )
         try model.loadAssets(from: modelDirectory)
@@ -579,4 +596,19 @@ public final class SenseVoiceModel: Module, STTGenerationModel {
         )
         return try fromDirectory(modelDirectory)
     }
+}
+
+/// Flat `quantization` object from config.json (uniform group size / bits).
+/// SenseVoice is quantized uniformly, so the interleaved per-layer form is
+/// not needed here (unlike FireRedASR2).
+private struct SenseVoiceQuantizationConfig: Decodable {
+    struct Quantization: Decodable {
+        let groupSize: Int
+        let bits: Int
+        enum CodingKeys: String, CodingKey {
+            case groupSize = "group_size"
+            case bits
+        }
+    }
+    let quantization: Quantization?
 }
