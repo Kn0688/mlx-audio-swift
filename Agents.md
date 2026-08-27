@@ -6,9 +6,10 @@ knowledge of the project.
 ## Project overview
 
 MLX Audio Swift is a modular Swift SDK for on-device audio processing
-(TTS, STT, STS, VAD, LID, codecs) built on [MLX](https://github.com/ml-explore/mlx-swift)
-for Apple Silicon. It is a Swift Package Manager package (no `.xcodeproj` at
-the root); models are downloaded at runtime from the HuggingFace Hub.
+(TTS, STT, STS, VAD, LID, punctuation restoration, codecs) built on
+[MLX](https://github.com/ml-explore/mlx-swift) for Apple Silicon. It is a
+Swift Package Manager package (no `.xcodeproj` at the root); models are
+downloaded at runtime from the HuggingFace Hub.
 
 - Package manifest: `Package.swift` (swift-tools-version 6.2)
 - Platforms: macOS 14+, iOS 17+ (Apple Silicon recommended)
@@ -48,6 +49,9 @@ Key dependencies (see `Package.swift` / `Package.resolved`):
   DeepFilterNet). `STSModel.swift` holds the factory.
 - `Sources/MLXAudioG2P` — grapheme-to-phoneme: neural ByT5 model plus
   dictionary lexicons. Self-contained (depends only on MLX/MLXNN).
+- `Sources/MLXAudioPunct` — punctuation restoration (CT-Transformer /
+  SANM, sherpa-onnx-aligned). Single model under
+  `Models/CTTransformerPunct/`; entry point `CTTransformerPunctModel`.
 - `Sources/MLXAudioUI` — SwiftUI components (currently a placeholder).
 - `Sources/Tools/` — five CLI executables: `mlx-audio-swift-tts`,
   `mlx-audio-swift-stt`, `mlx-audio-swift-sts`, `mlx-audio-swift-lid`,
@@ -61,12 +65,18 @@ Key dependencies (see `Package.swift` / `Package.resolved`):
   with convert/quantize/bench executables for Parakeet weights. See its
   README; it needs a swift.org 6.2 toolchain and manual `mlx.metallib`
   compilation.
+- `tools/punct-export` — separate SPM package with weight-dump / quantize /
+  bench tooling for the CT-Transformer punctuation model, plus Python
+  scripts to regenerate the sherpa-onnx alignment baseline. See its README;
+  same 6.2 toolchain and `mlx.metallib` caveats as parakeet-export.
 
 Module dependency graph (roughly): everything depends on `MLXAudioCore`;
 `MLXAudioCodecs` is used by TTS/STT/LID/STS; `MLXAudioSTS` additionally
-depends on TTS and STT; `MLXAudioTTS` depends on `MLXAudioG2P`. A legacy
-combined `MLXAudio` library product re-exports all modules for backwards
-compatibility — prefer the fine-grained products in new code.
+depends on TTS and STT; `MLXAudioTTS` depends on `MLXAudioG2P`;
+`MLXAudioPunct` depends only on `MLXAudioCore` (plus MLX/MLXFast/MLXNN and
+swift-huggingface). A legacy combined `MLXAudio` library product re-exports
+all modules for backwards compatibility — prefer the fine-grained products
+in new code.
 
 ## Architecture conventions
 
