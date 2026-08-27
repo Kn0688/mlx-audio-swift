@@ -1554,7 +1554,58 @@ HEAD 上原有的 where-scatter opt-in 版本)。MLX/mlx-c/mlx-swift 的
   参考(归一化长度 101.6%,19 点抽样 15 个严格单调对齐,其余 4 个
   为解码措辞差异)。
 
-## 十八、可上游化的 PR 清单(按优先级,2026-08-26)
+## 十八、SenseVoice 精度对比:int8 在真机全维度胜出(2026-08-27)
+
+SenseVoiceSmall(0.23B,encoder-only + CTC,fp32 936MB)的 fp32 / fp16 /
+int8 三档对比。工具:`tools/sensevoice-export`(quantize = int8 g64
+weight-only、fp16cast、bench、gemmbench);工件在
+`Kn90688/mlx-sensevoice-{fp16,int8}`,fp32 用 `mlx-community/SenseVoiceSmall`。
+
+加载侧配套改动:`SenseVoiceModel.fromDirectory` 读 config.json 的
+`quantization` 对象,只对 checkpoint 里有 `.scales` 的层建
+QuantizedLinear;forward 跟随 ctc_lo 权重 dtype(fp16 checkpoint 激活
+自动转 fp16,fbank/CMVN 保持 fp32)。
+
+### Mac(M3 Pro):三档速度打平
+
+bench(600s/120s 中文、英文短句,模型加载后热身 + 多次计时):
+fp32 RTF 0.0114 / int8 0.0116 / fp16 0.0112,全部打平;int8 甚至
+微慢。gemmbench 微基准给出机理:
+
+- fp32 GEMM 已打满 ~5 TFLOPS(M3 Pro 峰值 ~6.4),encoder 整段前向
+  M≈10000(LFR 后帧数),算术强度超 roofline 拐点近千倍,**纯计算受限**。
+- int8 是 weight-only:kernel 内反量化回 fp32 再算(MLX Metal 没有
+  int8×int8 整型 GEMM,Apple GPU 也没有 int8 点积单元),反量化开销
+  把峰值压到 ~3.6 TFLOPS,M≥10000 时只有 fp32 的 0.7~0.87x;
+  只在 M=1(逐 token decode)时快 1.07~1.25x。
+- fp16 峰值 ~5.9 TFLOPS:4096³ 方阵也只有 fp32 的 1.16x——
+  **M 系 Pro GPU 的 fp16 没有 2 倍 ALU 速率**(A 系手机芯片的老黄历
+  不适用于 M 系 Pro),只剩带宽减半,计算受限时用不上。
+
+### iPhone(A19 / g18p,MLXSTTDemo,VAD 切 ≤20s 段):int8 唯一有真实收益
+
+2min 中文:RTF fp32 0.030 / fp16 0.011 / int8 0.009,内存
+893/448/258MB。**注意:fp32 那轮是 app 首次跑 SenseVoice,3.5s 推理里
+2.85s 是 Metal pipeline 首次编译**——按每段温热耗时排序始终是
+int8(0.060s/段)< fp32(0.083)< fp16(0.107),fp16 在 A19 上同样
+没有 2 倍率。对比测试一定要先热身,否则把编译开销当成性能差异。
+
+3h48m 中文(1732 段,三轮连跑):推理 fp16 167.9s / fp32 150.7s /
+**int8 146.2s**。热状态逐轮劣化(nominal→fair→serious),int8 在
+最热的第三轮仍最快,实际优势被低估。VAD 23 个 slice 共 62~81s,
+占墙钟 ~30%,热降频对 VAD 影响最明显(2.7→3.5s/slice)。
+
+效果:2min 三档逐字节一致;3h48m int8 vs fp32 相似度 99.80%
+(149 处差异全是单字级增删替换,无一句丢失),fp16 vs fp32 99.98%。
+Mac 上整段直跑时 int8 多吐语气字的现象,在 VAD 分段(短 T)下消失。
+
+### 部署结论
+
+真机 int8 全维度胜出(最快、258MB、发热最低、效果无结构性损失),
+demo 已只保留 int8。fp16 的价值仅剩"比 fp32 省一半内存且无损",
+被 int8 覆盖。Mac 端无速度收益但量化对部署体积仍有意义。
+
+## 十九、可上游化的 PR 清单(按优先级,2026-08-26)
 
 从本 fork 已落地的改动里筛出对上游(Blaizzy/mlx-audio-swift)有价值、
 可独立成 PR 的项。共同前提:**先 fetch 上游 main 确认没有等价改动**,
@@ -1563,10 +1614,16 @@ rebase 后按 `CONTRIBUTING.md`(原子 PR、带测试、签名 commit)拆分提�
 
 ### P0 —— 正确性修复(最该提,零争议)
 
-1. **FireRedASR2 beam search topK 索引 bug**(a967447 + 0fb6116):
+1. **模型缓存不完整 bug**(cfb447e):`resolveModelType` 预下载不带
+   additional patterns,之后带 patterns 的 `fromPretrained` 误命中残缺
+   缓存,SenseVoice 的 am.mvn/tokenizer 永远缺失(输出裸 token ID)。
+   影响全部 19 处用 additionalMatchingPatterns 的模型。修复:下载后写
+   `.mlx-audio-patterns` manifest,缓存命中要求请求 patterns ⊆ 已记录,
+   否则带并集重下(hub 缓存去重大 blob)。
+2. **FireRedASR2 beam search topK 索引 bug**(a967447 + 0fb6116):
    beam>1 时候选索引展平后广播到所有行、不随行绑定,导致候选错配。
    真 bug,修复小,附单测。上游若还没修,这是最高价值 PR。
-2. **fbank int16 缩放修正**(fe1e997):FireRedASR2/SenseVoice 无条件
+3. **fbank int16 缩放修正**(fe1e997):FireRedASR2/SenseVoice 无条件
    按 int16 量程缩放输入,与参考实现对齐。
 
 ### P1 —— 自包含的性能收益(带测试,数值已验证逐字一致)
@@ -1590,7 +1647,9 @@ rebase 后按 `CONTRIBUTING.md`(原子 PR、带测试、签名 commit)拆分提�
 ### P2 —— 工具与体验(价值明确但 upstream 维护意愿待确认)
 
 11. **量化加载 + export/quantize/bench 工具**(94ce3a3、
-    tools/firered-export、whisper-export、parakeet-export)。
+    tools/firered-export、whisper-export、parakeet-export、
+    sensevoice-export;SenseVoiceModel 的 quantization 加载 +
+    dtype 跟随,十八节)。
 12. **`warmUp()`**(23e777e):吸收首段 JIT/编译开销,API 小。
 13. **model_type 回退推断**(1695aae):无法识别的 model_type 按
     repo 名推断,小 feature。
