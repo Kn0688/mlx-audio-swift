@@ -32,10 +32,13 @@ let package = Package(
         // Grapheme-to-Phoneme (neural ByT5 + dictionary lexicons)
         .library(name: "MLXAudioG2P", targets: ["MLXAudioG2P"]),
 
+        // Punctuation restoration (CT-Transformer / SANM)
+        .library(name: "MLXAudioPunct", targets: ["MLXAudioPunct"]),
+
         // Legacy combined library (for backwards compatibility)
         .library(
             name: "MLXAudio",
-            targets: ["MLXAudioCore", "MLXAudioCodecs", "MLXAudioTTS", "MLXAudioSTT", "MLXAudioVAD", "MLXAudioLID", "MLXAudioSTS", "MLXAudioUI", "MLXAudioG2P"]
+            targets: ["MLXAudioCore", "MLXAudioCodecs", "MLXAudioTTS", "MLXAudioSTT", "MLXAudioVAD", "MLXAudioLID", "MLXAudioSTS", "MLXAudioUI", "MLXAudioG2P", "MLXAudioPunct"]
         ),
         .executable(
             name: "mlx-audio-swift-tts",
@@ -228,6 +231,22 @@ let package = Package(
             path: "Sources/MLXAudioG2P"
         ),
 
+        // MARK: - MLXAudioPunct
+        .target(
+            name: "MLXAudioPunct",
+            dependencies: [
+                "MLXAudioCore",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "HuggingFace", package: "swift-huggingface")
+            ],
+            path: "Sources/MLXAudioPunct",
+            exclude: [
+                "Models/CTTransformerPunct/README.md"
+            ]
+        ),
+
         // MARK: - MLXAudioUI
         .target(
             name: "MLXAudioUI",
@@ -238,7 +257,7 @@ let package = Package(
             ],
             path: "Sources/MLXAudioUI"
         ),
-        
+
         .executableTarget(
             name: "mlx-audio-swift-tts",
             dependencies: ["MLXAudioCore", "MLXAudioTTS", "MLXAudioSTT"],
@@ -292,7 +311,8 @@ let package = Package(
                 "MLXAudioSTS",
                 "MLXAudioLID",
                 "mlx-audio-swift-lid",
-                "MLXAudioG2P"
+                "MLXAudioG2P",
+                "MLXAudioPunct"
             ],
             path: "Tests",
             resources: [
