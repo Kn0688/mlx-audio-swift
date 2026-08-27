@@ -6,10 +6,11 @@ import UIKit
 @preconcurrency import MLXAudioSTT
 @preconcurrency import MLXAudioVAD
 
-/// The two ASR models under test, downloaded from HuggingFace on first use.
+/// The ASR models under test, downloaded from HuggingFace on first use.
 enum DemoModel: String, CaseIterable, Identifiable {
     case fireRed
     case parakeet
+    case senseVoice
 
     var id: String { rawValue }
 
@@ -17,6 +18,7 @@ enum DemoModel: String, CaseIterable, Identifiable {
         switch self {
         case .fireRed: "FireRedASR2 中文"
         case .parakeet: "Parakeet English"
+        case .senseVoice: "SenseVoice 多语种"
         }
     }
 
@@ -24,6 +26,12 @@ enum DemoModel: String, CaseIterable, Identifiable {
         switch self {
         case .fireRed: "Kn90688/mlx-fireredasr"
         case .parakeet: "Kn90688/mlx-parakeet" // 8bit quantized
+        // int8 g64, converted with tools/sensevoice-export. On-device A/B
+        // (2min + 3h48m zh, VAD-segmented): fastest of fp32/fp16/int8, 258 MB
+        // resident, transcript 99.8% identical to fp32 with no dropped spans.
+        // fp16 has no fp16-ALU dividend on this GPU class (same as desktop
+        // M3 Pro) and was strictly dominated, so only int8 is kept.
+        case .senseVoice: "Kn90688/mlx-sensevoice-int8"
         }
     }
 
@@ -31,7 +39,7 @@ enum DemoModel: String, CaseIterable, Identifiable {
     var joinSeparator: String {
         switch self {
         case .fireRed: ""
-        case .parakeet: " "
+        case .parakeet, .senseVoice: " "
         }
     }
 
@@ -41,6 +49,7 @@ enum DemoModel: String, CaseIterable, Identifiable {
         switch self {
         case .fireRed: 1_150_000_000 // ~1.1 GB bf16 safetensors
         case .parakeet: 650_000_000 // ~600 MB 8bit
+        case .senseVoice: 280_000_000 // ~268 MB int8 g64
         }
     }
 }
@@ -112,14 +121,17 @@ final class Transcriber: ObservableObject {
         if loadedModel == kind, model != nil { return }
         unload()
 
+        let repo = kind.repo
+        let title = kind.title
+
         // Pre-download with byte-level progress, into the same cache dir the
         // loaders use, so fromPretrained/loadModel below hit the cache.
-        guard let repoID = Repo.ID(rawValue: kind.repo) else {
+        guard let repoID = Repo.ID(rawValue: repo) else {
             throw NSError(domain: "MLXSTTDemo", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "无效的模型仓库: \(kind.repo)",
+                NSLocalizedDescriptionKey: "无效的模型仓库: \(repo)",
             ])
         }
-        step("检查模型缓存 \(kind.repo) …")
+        step("检查模型缓存 \(repo) …")
         let client = HubClient(cache: .default)
 
         // The Xet download path (>16 MiB files) reports no progress, so
@@ -137,7 +149,7 @@ final class Transcriber: ObservableObject {
                 self.progress = ratio
                 self.status = String(
                     format: "下载模型 %lld / ~%lld MB (%@)",
-                    delta / 1_000_000, expected / 1_000_000, kind.repo
+                    delta / 1_000_000, expected / 1_000_000, repo
                 )
             }
         }
@@ -146,18 +158,24 @@ final class Transcriber: ObservableObject {
         _ = try await ModelUtils.resolveOrDownloadModel(
             client: client,
             repoID: repoID,
-            requiredExtension: "safetensors"
+            requiredExtension: "safetensors",
+            // SenseVoice also needs am.mvn (CMVN) + the SentencePiece *.model
+            // tokenizer; fetch them in the same pass so fromPretrained's
+            // pattern check sees a complete snapshot.
+            additionalMatchingPatterns: kind == .senseVoice ? ["*.mvn", "*.model", "tokenizer*"] : []
         )
         progress = 1
-        log.log("model files ready: \(kind.repo)")
+        log.log("model files ready: \(repo)")
 
-        step("加载模型 \(kind.title) …")
+        step("加载模型 \(title) …")
         let box: Box<any STTGenerationModel> = try await Task.detached {
             switch kind {
             case .fireRed:
-                return Box(try await FireRedASR2Model.fromPretrained(kind.repo))
+                return Box(try await FireRedASR2Model.fromPretrained(repo))
             case .parakeet:
-                return Box(try await STT.loadModel(modelRepo: kind.repo))
+                return Box(try await STT.loadModel(modelRepo: repo))
+            case .senseVoice:
+                return Box(try await SenseVoiceModel.fromPretrained(repo))
             }
         }.value
         let loaded = box.value
@@ -181,7 +199,7 @@ final class Transcriber: ObservableObject {
 
         model = loaded
         loadedModel = kind
-        step("模型已加载:\(kind.title)")
+        step("模型已加载:\(title)")
     }
 
     func unload() {
