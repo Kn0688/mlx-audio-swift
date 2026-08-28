@@ -12,6 +12,7 @@ enum DemoModel: String, CaseIterable, Identifiable {
     case fireRed
     case parakeet
     case senseVoice
+    case whisper
 
     var id: String { rawValue }
 
@@ -20,6 +21,7 @@ enum DemoModel: String, CaseIterable, Identifiable {
         case .fireRed: "FireRedASR2 中文"
         case .parakeet: "Parakeet English"
         case .senseVoice: "SenseVoice 多语种"
+        case .whisper: "Whisper medium 多语种"
         }
     }
 
@@ -33,6 +35,10 @@ enum DemoModel: String, CaseIterable, Identifiable {
         // fp16 has no fp16-ALU dividend on this GPU class (same as desktop
         // M3 Pro) and was strictly dominated, so only int8 is kept.
         case .senseVoice: "Kn90688/mlx-sensevoice-int8"
+        // encoder int8 + decoder int4 g64, converted with
+        // tools/whisper-export. Known caveat: the int4 decoder can
+        // hallucinate on noisy/non-speech segments (OPTIMIZATION_NOTES §19).
+        case .whisper: "Kn90688/mlx-whisper-medium-8e4d"
         }
     }
 
@@ -41,6 +47,9 @@ enum DemoModel: String, CaseIterable, Identifiable {
         switch self {
         case .fireRed: ""
         case .parakeet, .senseVoice: " "
+        // Whisper's English tokens carry their own leading spaces; Chinese
+        // needs none — join directly.
+        case .whisper: ""
         }
     }
 
@@ -51,6 +60,7 @@ enum DemoModel: String, CaseIterable, Identifiable {
         case .fireRed: 1_150_000_000 // ~1.1 GB bf16 safetensors
         case .parakeet: 650_000_000 // ~600 MB 8bit
         case .senseVoice: 280_000_000 // ~268 MB int8 g64
+        case .whisper: 650_000_000 // ~622 MB 8e4d
         }
     }
 }
@@ -182,6 +192,8 @@ final class Transcriber: ObservableObject {
                 return Box(try await STT.loadModel(modelRepo: repo))
             case .senseVoice:
                 return Box(try await SenseVoiceModel.fromPretrained(repo))
+            case .whisper:
+                return Box(try await STT.loadModel(modelRepo: repo))
             }
         }.value
         let loaded = box.value
@@ -201,6 +213,10 @@ final class Transcriber: ObservableObject {
                 }.value
             }
             log.log("warmup done")
+        }
+        if let whisper = loaded as? WhisperModel {
+            whisper.useCompiledDecodeStep = useCompiledStep
+            log.log("whisper useCompiledDecodeStep=\(useCompiledStep)")
         }
 
         model = loaded

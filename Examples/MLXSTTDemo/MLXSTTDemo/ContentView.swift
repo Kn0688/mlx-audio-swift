@@ -37,6 +37,11 @@ struct ContentView: View {
                     Toggle("编译步进 (compiled step)", isOn: $useCompiledStep)
                 }
 
+                if selectedModel == .whisper {
+                    // Whisper 的 compiled step 开关(真机 A/B 用;Mac 上无收益)
+                    Toggle("编译步进 (compiled step)", isOn: $useCompiledStep)
+                }
+
                 // 整段转写完成后对最终结果过一遍标点模型;模型加载失败
                 // 时自动降级为原文
                 Toggle("标点恢复", isOn: $transcriber.punctuationEnabled)
