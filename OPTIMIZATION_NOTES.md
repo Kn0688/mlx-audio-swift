@@ -1605,7 +1605,131 @@ Mac 上整段直跑时 int8 多吐语气字的现象,在 VAD 分段(短 T)下消
 demo 已只保留 int8。fp16 的价值仅剩"比 fp32 省一半内存且无损",
 被 int8 覆盖。Mac 端无速度收益但量化对部署体积仍有意义。
 
-## 十九、可上游化的 PR 清单(按优先级,2026-08-26)
+## 十九、Whisper 第二轮:int8 基准的图内回喂 + QKV 融合 + compile(2026-08-28)
+
+### 背景与问题
+
+第一轮(`ab2f357`,第二节)后 Whisper medium fp32 RTF 0.105。本轮问题:
+**在 int8 量化基础上**,减派发类优化的收益是否放大(FireRed 经验:量化后
+GEMV 带宽成本下降,派发/同步占比升高)。全部测量在 Mac、medium、6 wav /
+71.9s(`Tests/media` 输入集)上进行,bench 新增 `WHISPER_TIMING=1` 分段计时
+(mel/enc/dec per chunk)与 `--compiled-step` 开关。
+
+### 基线(优化前,同机同集)
+
+| 配置 | 总 RTF | enc 合计 | dec 合计 |
+|---|---|---|---|
+| fp32 | 0.1108 | 1.92s | 6.01s |
+| int8(uniform, g64, 877MB) | 0.0707 | 1.76s | 3.32s |
+
+int8 本身快 1.57x,且与 fp32 文本 6/6 逐字一致。量化后 enc 几乎不变
+(一次性大 GEMM,计算/带宽混合型),dec 大降(逐 token GEMV 纯带宽型)——
+与第九节 FireRed 的量化分段结论同构。
+
+### A. 图内回喂,消除每 token 同步(greedy 路径,默认开)
+
+原来每步 `eval(logits)` + `argMax().item()` 读回 host,等于每 token 把 GPU
+流水线排空一次。改成 argmax 结果以 MLXArray 留图内、直接回喂下一步
+embedding;host 每 8 个 token(`feedbackBlock`)一次 `asArray` 块读回,
+统一查 EOT/补文本/发 streaming delta;每步 `asyncEval(tokenArr)` 无阻塞
+提交以防懒惰图膨胀。EOT 落在块中间时截断(多算的 ≤7 步随 chunk 丢弃)。
+temperature>0 走原逐步路径不变。可测入口:`WhisperModel.drainTokenBlock`。
+
+| 配置 | 总 RTF | dec |
+|---|---|---|
+| fp32 | 0.1108 → 0.1019 | 6.01 → 5.54(-7.8%) |
+| int8 | 0.0707 → 0.0635 | 3.32 → 2.78(**-16.3%**) |
+
+文本 6/6 逐字一致(两种精度)。**假设成立:int8 上 dec 收益是 fp32 的两倍。**
+
+### B1. decoder self-attn QKV 融合(加载时,默认生效)
+
+`sanitize` 末尾把 decoder 各层 `q/k_v_proj` 合成 `w_qkv`(k 无 bias 补零;
+量化 checkpoint 的 packed weight/scales/biases 沿输出维 axis-0 拼接同样成立),
+decoder 层改用 `WhisperFusedSelfAttention.projectQKV`(一次 matmul + 三次
+slice);量化加载路径按"精确 override 键优先、缺失才回退 q_proj"解析
+`w_qkv` 的量化设置(回退兼容逐层枚举 q/k/v 的旧配置)。仓库权重格式不变。
+
+Mac 结果:**噪声内持平**(int8 dec 2.78→2.74;fp32 两轮 0.1066/0.1148,但未
+改动的 enc 段同轮也在劣化 1.78→1.85→2.14,机器在漂移,数据不可信)。
+教训复述:**顺序 bench 要穿插对照组,否则热漂移会被记到优化头上。**
+保留融合(真机派发延迟更高;且是 B2 编译步的前置),真机数据待补。
+
+### B2. 固定形状 compile decode step(opt-in,默认关)
+
+照搬 FireRed `makeCompiledDecodeStep`:token/posRow/writeMask/attnMask 作
+输入数组,KV append 用 `MLX.where(writeMask, newK, keys)`(one-hot 数据依赖
+替代 slice 赋值——切边界是 Swift 值会逐步重 trace),attention 走全 buffer +
+加性 mask。进程级缓存编译闭包(`WhisperCompiledStepCache`,VAD 的 SIGILL
+教训:`CompiledFunction` 析构与图拆除竞态)。开关
+`WhisperModel.useCompiledDecodeStep` / bench `--compiled-step`,失败一次性
+回退 plain 路径。
+
+Mac 结果:**dec 无差异**(int8 2.76 vs 2.73;fp32 5.61 vs 5.58),与第十节
+FireRed 的 Mac 阴性结论一致。保留开关等真机。
+
+**坑(测试抓住的)**:编译图输出若按"每层 K/V 交替"append
+(`[K0,V0,K1,V1...]`),与读取端约定的 `[logits, K..., V...]` 布局错位,
+首轮就把 cache 写坏(diff 0.79)。`compiledDecodeStepMatchesPlainStep`
+(plain vs compiled 各 5 步,1e-4)固化了正确布局。
+
+### C. encoder compile(默认开,GPU only)
+
+输入形状永远固定(30s → `[1, 3000, 80]`),进程级缓存
+(`WhisperEncoderCompileCache`,键 = 实例 + 形状)逐 chunk 回放。
+
+- 稳态:enc 每 chunk 0.288s → 0.276s(int8,~4%);fp32 合计 1.92 → 1.71。
+- **一次性成本:首个 chunk 付 ~0.6s 的 Metal JIT trace**(b2off 首轮
+  enc=0.895s vs 稳态 0.274s)。Metal 系统级 shader 缓存跨进程复用,
+  第二次进程起基本消失。短音频一次性场景净亏,长音频/常驻进程可忽略;
+  demo 侧可用 warmUp 吸收(FireRed 已有同款)。
+
+### 汇总(medium,int8 为主)
+
+| 配置 | RTF | 相对基线 |
+|---|---|---|
+| base | 0.0707 | — |
+| +A | 0.0635 | -10.2% |
+| +A+B1 | 0.0634 | 持平(噪声内) |
+| +A+B1+C(B2 off) | 0.0701* / 稳态约 0.063 | *含一次性 JIT trace 0.62s |
+| +A+B1+C+B2 on | 0.0614 | **-13.2%** |
+
+最终部署配置(8e4d + compiled step)RTF **0.0571**,见附录。
+
+fp32:0.1108 → 0.1016(-8.3%)。所有配置文本与基线 6/6 逐字一致。
+测试:WhisperTests 13/13(新增 drainTokenBlock ×2、融合投影/键名 ×2、
+compiled step 等价、compiled encoder 等价)。
+
+结论:A 是本轮主要收益,且在 int8 上放大(验证了"量化后减派发类优化收益
+放大"的假设);B1/C 量级小但在噪声外的方向上为正;B2 Mac 阴性、开关保留
+待真机。真机(int8)才是这组优化的目标场景,demo 集成后复测。
+
+### 附:Whisper 混合精度(8e4d)实验与部署决策
+
+sherpa-onnx 的 Whisper 部署配方是 encoder int8 + decoder int4,FireRed 的
+8e4d 也很成功(第九节),照搬到 Whisper:
+
+| 配置 | 体积 | RTF(B2 off/on) | 文本 |
+|---|---|---|---|
+| int8 g64 | 877MB | 0.0634 / 0.0614 | 6/6 与 fp32 一致 |
+| 8e4d g64 | 649MB | 0.0652 / **0.0571** | 4/6 有 diff,**noisy_audio 整段幻听** |
+| 8e4d g32 | ~700MB | 0.0790 / 0.0697 | 仍幻听,intention 也飘,且更慢 |
+
+- decoder int4 后 GEMV 更快、派发占比更高,**compiled step 首次出现真收益**
+  (dec 2.71→2.40,-11%)——佐证了"量化越深,compile 价值越大"。
+- 但精度否决:FireRed 的 8e4d 靠 beam3 兜底(beam1 也只有微 diff,第九节),
+  Whisper 是 greedy,无此保护;**group 64→32 救不回来**(幻听内容变了但同样错),
+  反而更慢(scale 带宽翻倍)。
+- 结论:**decoder int4 在 greedy 下有噪声音频幻听风险,与 group 无关**。
+  部署决策(2026-08-28,用户拍板):**用 8e4d**(体积 -26%,compiled step
+  下 decode -12%,干净音频 diff 均为词级且有来有回);噪声/音乐段的幻听
+  留作已知跟进项(候选:检测低置信段重跑、给 Whisper 加 beam、或 decoder
+  int6)。
+- 过程中修了一个加载 bug:quantize 工具枚举的 override 键已是 `w_qkv`,
+  加载侧的 `w_qkv→q_proj` 回退映射会把 4bit 覆盖顶成 8bit(shape mismatch
+  报错);已改为"精确键优先,缺失才回退"(兼容旧配置)。
+
+## 二十、可上游化的 PR 清单(按优先级,2026-08-26)
 
 从本 fork 已落地的改动里筛出对上游(Blaizzy/mlx-audio-swift)有价值、
 可独立成 PR 的项。共同前提:**先 fetch 上游 main 确认没有等价改动**,
@@ -1643,6 +1767,10 @@ rebase 后按 `CONTRIBUTING.md`(原子 PR、带测试、签名 commit)拆分提�
 10. **Whisper:抑制 mask 预计算 + 混合精度量化加载 + KV buffer**
     (ab2f357 + 49ca656 + 05bb684):~15%,注意 05bb684 记录的
     30s 零垫是 load-bearing,PR 描述里要写清楚。
+    2026-08-28 追加(十九节):**greedy 图内回喂**(每 8 token 一次同步,
+    int8 dec -16%)+ **decoder QKV 融合**(加载时,含量化权重拼接)+
+    **encoder compile**(固定 30s 形状,稳态 enc -4~7%),均带等价性
+    单测、逐字一致,可并入同一 PR 或单列。
 
 ### P2 —— 工具与体验(价值明确但 upstream 维护意愿待确认)
 
