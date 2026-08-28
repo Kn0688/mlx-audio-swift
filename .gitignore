@@ -27,3 +27,6 @@ audit-repo/
 tools/punct-export/.venv/
 tools/punct-export/src/
 tools/punct-export/out/
+tools/whisper-export/out*/
+tools/whisper-export/*.jsonl
+tools/whisper-export/*.timing.log

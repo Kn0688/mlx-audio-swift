@@ -7,27 +7,33 @@ func err(_ s: String) {
     FileHandle.standardError.write((s + "\n").data(using: .utf8)!)
 }
 
-// bench <model_dir_or_repo> <wav_dir> [out.jsonl] [--lang <code>]
+// bench <model_dir_or_repo> <wav_dir> [out.jsonl] [--lang <code>] [--compiled-step]
 // Loads the model once (local directory or HF repo id), transcribes every
 // .wav in wav_dir, writes per-file JSONL (file, seconds, audio_seconds, rtf,
 // text). Use it for fp32 baselines and quantized-vs-fp32 output comparison.
 // --lang pins the prompt language (e.g. "en"); without it the model gets no
 // language token, which is unreliable on some inputs.
+// --compiled-step enables WhisperModel.useCompiledDecodeStep (opt-in fixed-
+// shape compiled decode step; default off).
 
 let args = CommandLine.arguments
 guard args.count >= 3 else {
-    err("usage: bench <model_dir_or_repo> <wav_dir> [out.jsonl] [--lang <code>]")
+    err("usage: bench <model_dir_or_repo> <wav_dir> [out.jsonl] [--lang <code>] [--compiled-step]")
     exit(1)
 }
 let modelArg = args[1]
 let wavDir = args[2]
 var outPath: String? = nil
 var language: String? = nil
+var useCompiledStep = false
 var i = 3
 while i < args.count {
     if args[i] == "--lang", i + 1 < args.count {
         language = args[i + 1]
         i += 2
+    } else if args[i] == "--compiled-step" {
+        useCompiledStep = true
+        i += 1
     } else if outPath == nil {
         outPath = args[i]
         i += 1
@@ -37,13 +43,18 @@ while i < args.count {
 }
 
 do {
-    try await run(modelArg: modelArg, wavDir: wavDir, outPath: outPath, language: language)
+    try await run(
+        modelArg: modelArg, wavDir: wavDir, outPath: outPath,
+        language: language, useCompiledStep: useCompiledStep)
 } catch {
     err("FATAL: \(error)")
     exit(1)
 }
 
-func run(modelArg: String, wavDir: String, outPath: String?, language: String?) async throws {
+func run(
+    modelArg: String, wavDir: String, outPath: String?, language: String?,
+    useCompiledStep: Bool
+) async throws {
     let fm = FileManager.default
     let wavs = try fm.contentsOfDirectory(atPath: wavDir)
         .filter { $0.hasSuffix(".wav") }

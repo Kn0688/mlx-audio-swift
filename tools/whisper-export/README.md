@@ -127,3 +127,21 @@ checkpoints benefit without re-exporting. Note: feeding the encoder the
 audio's actual frame count instead of the zero-padded 30 s window was tried
 and reverted — without the padded-frame context the decoder stops emitting
 EOT and falls into repetition loops.
+
+2026-08-28 round 2 (6 wavs / 71.9 s, fp32 vs uniform int8 g64; transcripts
+identical to baseline in all rows). `WHISPER_TIMING=1` prints per-chunk
+mel/enc/dec splits to stderr:
+
+| config | fp32 RTF | int8 RTF | notes |
+|---|---|---|---|
+| baseline | 0.1108 | 0.0707 | int8 alone is 1.57x |
+| + in-graph token feedback (greedy) | 0.1019 | 0.0635 | decode −7.8% / **−16.3%** |
+| + fused decoder QKV | 0.1066 | 0.0634 | neutral on Mac within noise |
+| + compiled encoder | 0.1021 | 0.0701* | enc ~−4–7% steady state; *first chunk pays a one-time ~0.6 s JIT trace (steady-state total ≈ 0.062) |
+| + compiled decode step (`--compiled-step`, opt-in) | 0.1016 | 0.0614 | no Mac dec gain (same as FireRedASR2); kept for on-device A/B |
+
+Mixed-precision `8e4d` (encoder int8 + decoder int4, 649 MB) is the fastest
+configuration (RTF 0.0571 with the compiled decode step) and the current
+deployment choice. Known caveat: the int4 decoder can hallucinate on
+noisy/non-speech segments under greedy decoding (group 32 does not help) —
+tracked as a follow-up (see OPTIMIZATION_NOTES §19).
