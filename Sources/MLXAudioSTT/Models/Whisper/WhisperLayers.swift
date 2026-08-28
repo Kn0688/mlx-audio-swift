@@ -72,6 +72,48 @@ final class WhisperAttention: Module {
     }
 }
 
+// MARK: - Decoder self-attention (fused QKV)
+
+/// Decoder self-attention with a fused QKV projection: one matmul per step
+/// instead of three (q/k/v_proj are fused into `w_qkv` at load time — see
+/// `WhisperModel.fuseDecoderSelfAttentionQKV`). Whisper's k_proj has no
+/// bias; the fused bias fills that segment with zeros. Decode is
+/// dispatch-bound, so every kernel removed from the step is a direct win.
+final class WhisperFusedSelfAttention: Module {
+    let embedDim: Int
+    let numHeads: Int
+    let headDim: Int
+    let scaling: Float
+
+    @ModuleInfo(key: "w_qkv") var qkvProj: Linear
+    @ModuleInfo(key: "out_proj") var outProj: Linear
+
+    init(embedDim: Int, numHeads: Int) {
+        self.embedDim = embedDim
+        self.numHeads = numHeads
+        self.headDim = embedDim / numHeads
+        self.scaling = pow(Float(headDim), -0.5)
+        self._qkvProj.wrappedValue = Linear(embedDim, 3 * embedDim, bias: true)
+        self._outProj.wrappedValue = Linear(embedDim, embedDim, bias: true)
+    }
+
+    /// Project x to queries/keys/values with one matmul; each returned as
+    /// [B, numHeads, T, headDim].
+    func projectQKV(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        let B = x.shape[0]
+        let T = x.shape[1]
+        let fused = qkvProj(x)
+        func splitHeads(_ y: MLXArray) -> MLXArray {
+            y.reshaped([B, T, numHeads, headDim]).transposed(0, 2, 1, 3)
+        }
+        return (
+            splitHeads(fused[0..., 0..., 0..<embedDim]),
+            splitHeads(fused[0..., 0..., embedDim..<(2 * embedDim)]),
+            splitHeads(fused[0..., 0..., (2 * embedDim)...])
+        )
+    }
+}
+
 // MARK: - Encoder
 
 final class WhisperEncoderLayer: Module {
@@ -173,7 +215,7 @@ struct WhisperLayerCache {
 final class WhisperDecoderLayer: Module {
     let maxTargetPositions: Int
 
-    @ModuleInfo(key: "self_attn") var selfAttn: WhisperAttention
+    @ModuleInfo(key: "self_attn") var selfAttn: WhisperFusedSelfAttention
     @ModuleInfo(key: "self_attn_layer_norm") var selfAttnLayerNorm: LayerNorm
     @ModuleInfo(key: "encoder_attn") var encoderAttn: WhisperAttention
     @ModuleInfo(key: "encoder_attn_layer_norm") var encoderAttnLayerNorm: LayerNorm
@@ -184,7 +226,7 @@ final class WhisperDecoderLayer: Module {
     init(config: WhisperConfig) {
         let d = config.dModel
         self.maxTargetPositions = config.maxTargetPositions
-        self._selfAttn.wrappedValue = WhisperAttention(
+        self._selfAttn.wrappedValue = WhisperFusedSelfAttention(
             embedDim: d,
             numHeads: config.decoderAttentionHeads
         )
@@ -210,14 +252,13 @@ final class WhisperDecoderLayer: Module {
 
         // Self-attention with a preallocated KV buffer: append the new K/V via
         // slice assignment and attend over the valid prefix, avoiding a full
-        // cache concatenation (and copy) on every decode step.
+        // cache concatenation (and copy) on every decode step. Q/K/V come
+        // from one fused projection (w_qkv, fused at load time).
         let B = h.shape[0]
         let Tq = h.shape[1]
         let H = selfAttn.numHeads
         let dK = selfAttn.headDim
-        let q = selfAttn.qProj(h).reshaped([B, Tq, H, dK]).transposed(0, 2, 1, 3)
-        let newK = selfAttn.kProj(h).reshaped([B, Tq, H, dK]).transposed(0, 2, 1, 3)
-        let newV = selfAttn.vProj(h).reshaped([B, Tq, H, dK]).transposed(0, 2, 1, 3)
+        let (q, newK, newV) = selfAttn.projectQKV(h)
 
         let start = cache.selfLen
         let end = start + Tq

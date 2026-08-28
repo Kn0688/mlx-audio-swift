@@ -4926,6 +4926,170 @@ struct WhisperTests {
             }
         }
     }
+
+    @Test func drainTokenBlockAppendsUntilEnd() {
+        var generated: [Int] = []
+        let finished = WhisperModel.drainTokenBlock(
+            [MLXArray([Int32(10)]), MLXArray([Int32(11)]), MLXArray([Int32(12)])],
+            endOfTextId: 99,
+            into: &generated
+        )
+        #expect(!finished)
+        #expect(generated == [10, 11, 12])
+    }
+
+    @Test func drainTokenBlockStopsAtEndOfTextMidBlock() {
+        var generated: [Int] = []
+        let finished = WhisperModel.drainTokenBlock(
+            [MLXArray([Int32(10)]), MLXArray([Int32(99)]), MLXArray([Int32(12)])],
+            endOfTextId: 99,
+            into: &generated
+        )
+        #expect(finished)
+        // Tokens after EOT in the same block are discarded (the in-graph
+        // feedback loop computes up to K-1 steps past EOT).
+        #expect(generated == [10])
+    }
+
+    @Test func fusedSelfAttentionProjectionMatchesUnfused() throws {
+        let E = 64, H = 4
+        MLXRandom.seed(7)
+        let wq = MLXRandom.uniform(0 ..< 1, [E, E])
+        let bq = MLXRandom.uniform(0 ..< 1, [E])
+        let wk = MLXRandom.uniform(0 ..< 1, [E, E])
+        let wv = MLXRandom.uniform(0 ..< 1, [E, E])
+        let bv = MLXRandom.uniform(0 ..< 1, [E])
+        let x = MLXRandom.uniform(0 ..< 1, [2, 3, E])
+
+        let fused = WhisperFusedSelfAttention(embedDim: E, numHeads: H)
+        try fused.update(
+            parameters: ModuleParameters.unflattened([
+                "w_qkv.weight": MLX.concatenated([wq, wk, wv], axis: 0),
+                "w_qkv.bias": MLX.concatenated([bq, MLXArray.zeros([E]), bv], axis: 0),
+            ]), verify: .none)
+
+        let (q, k, v) = fused.projectQKV(x)
+        let dK = E / H
+        func heads(_ y: MLXArray) -> MLXArray {
+            y.reshaped([2, 3, H, dK]).transposed(0, 2, 1, 3)
+        }
+        let qRef = heads(MLX.matmul(x, wq.T) + bq)
+        let kRef = heads(MLX.matmul(x, wk.T))
+        let vRef = heads(MLX.matmul(x, wv.T) + bv)
+        #expect(max(abs(q - qRef)).max().item(Float.self) < 1e-5)
+        #expect(max(abs(k - kRef)).max().item(Float.self) < 1e-5)
+        #expect(max(abs(v - vRef)).max().item(Float.self) < 1e-5)
+    }
+
+    @Test func sanitizeFusesDecoderSelfAttentionQKV() {
+        let config = WhisperConfig(decoderLayers: 1)
+        let E = config.dModel
+        let q = MLXArray.ones([E, E])
+        let bq = MLXArray.ones([E])
+        let k = MLXArray.ones([E, E]) * 2
+        let v = MLXArray.ones([E, E]) * 3
+        let bv = MLXArray.ones([E]) * 3
+        var weights: [String: MLXArray] = [
+            "model.decoder.layers.0.self_attn.q_proj.weight": q,
+            "model.decoder.layers.0.self_attn.q_proj.bias": bq,
+            "model.decoder.layers.0.self_attn.k_proj.weight": k,
+            "model.decoder.layers.0.self_attn.v_proj.weight": v,
+            "model.decoder.layers.0.self_attn.v_proj.bias": bv,
+            // Encoder keys with the same suffix must stay untouched.
+            "model.encoder.layers.0.self_attn.q_proj.weight": q,
+        ]
+        // Quantized variants are fused as well.
+        let groupCount = E / 64
+        weights["model.decoder.layers.0.self_attn.q_proj.scales"] = MLXArray.ones([E, groupCount])
+        weights["model.decoder.layers.0.self_attn.k_proj.scales"] = MLXArray.ones([E, groupCount]) * 2
+        weights["model.decoder.layers.0.self_attn.v_proj.scales"] = MLXArray.ones([E, groupCount]) * 3
+        weights["model.decoder.layers.0.self_attn.q_proj.biases"] = MLXArray.ones([E, groupCount])
+        weights["model.decoder.layers.0.self_attn.k_proj.biases"] = MLXArray.ones([E, groupCount]) * 2
+        weights["model.decoder.layers.0.self_attn.v_proj.biases"] = MLXArray.ones([E, groupCount]) * 3
+
+        let out = WhisperModel.fuseDecoderSelfAttentionQKV(weights, config: config)
+        #expect(out["model.decoder.layers.0.self_attn.w_qkv.weight"] != nil)
+        #expect(out["model.decoder.layers.0.self_attn.w_qkv.weight"]!.shape == [3 * E, E])
+        #expect(out["model.decoder.layers.0.self_attn.q_proj.weight"] == nil)
+        #expect(out["model.decoder.layers.0.self_attn.k_proj.weight"] == nil)
+        #expect(out["model.decoder.layers.0.self_attn.v_proj.weight"] == nil)
+        #expect(out["model.decoder.layers.0.self_attn.w_qkv.scales"] != nil)
+        #expect(out["model.decoder.layers.0.self_attn.w_qkv.biases"] != nil)
+        // k_proj has no bias in Whisper — the fused bias's middle segment is zero.
+        let fusedBias = out["model.decoder.layers.0.self_attn.w_qkv.bias"]!
+        #expect(fusedBias[E].item(Float.self) == 0)
+        // Encoder keys survive.
+        #expect(out["model.encoder.layers.0.self_attn.q_proj.weight"] != nil)
+    }
+
+    @Test func compiledDecodeStepMatchesPlainStep() {
+        let config = WhisperConfig(
+            vocabSize: 128, numMelBins: 80, dModel: 64,
+            encoderLayers: 2, encoderAttentionHeads: 4, encoderFfnDim: 128,
+            maxSourcePositions: 16, decoderLayers: 2, decoderAttentionHeads: 4,
+            decoderFfnDim: 128, maxTargetPositions: 32
+        )
+        MLXRandom.seed(11)
+        let model = WhisperModel(config: config)
+        eval(model)
+
+        let encoderHidden = MLXRandom.uniform(0 ..< 1, [1, 16, 64])
+        let prompt = MLXArray([Int32(1), Int32(2), Int32(3)]).expandedDimensions(axis: 0)
+
+        // Plain: prefill + 5 single steps through the buffer-cache path.
+        var cachesPlain = (0 ..< config.decoderLayers).map { _ in WhisperLayerCache() }
+        var hidden = model.model.decoder(
+            tokens: prompt, startPosition: 0, encoderHidden: encoderHidden, caches: &cachesPlain)
+        var logitsPlain = model.model.decoder.projectToVocab(hidden[0, -1])
+        eval(logitsPlain)
+        for step in 0 ..< 5 {
+            let token = logitsPlain.argMax(axis: -1).asType(DType.int32).reshaped([1, 1])
+            hidden = model.model.decoder(
+                tokens: token, startPosition: 3 + step,
+                encoderHidden: encoderHidden, caches: &cachesPlain)
+            logitsPlain = model.model.decoder.projectToVocab(hidden[0, -1])
+            eval(logitsPlain)
+        }
+
+        // Compiled: same prefill, then 5 fixed-shape compiled steps.
+        var cachesCompiled = (0 ..< config.decoderLayers).map { _ in WhisperLayerCache() }
+        hidden = model.model.decoder(
+            tokens: prompt, startPosition: 0, encoderHidden: encoderHidden, caches: &cachesCompiled)
+        var logitsCompiled = model.model.decoder.projectToVocab(hidden[0, -1])
+        eval(logitsCompiled)
+        let stepFn = model.makeCompiledDecodeStep()
+        for step in 0 ..< 5 {
+            let token = logitsCompiled.argMax(axis: -1).asType(DType.int32).reshaped([1, 1])
+            let out = model.decodeOneStepCompiled(
+                token, caches: &cachesCompiled, position: 3 + step, compiledStep: stepFn)
+            #expect(out != nil)
+            logitsCompiled = out!
+            eval(logitsCompiled)
+        }
+        // Metal JIT fusion may reorder float reductions — compare with
+        // tolerance, not bitwise.
+        let diff = max(abs(logitsPlain - logitsCompiled)).max().item(Float.self)
+        #expect(diff < 1e-4)
+        #expect(cachesCompiled[0].selfLen == cachesPlain[0].selfLen)
+    }
+
+    @Test func compiledEncoderMatchesEager() {
+        let config = WhisperConfig(
+            vocabSize: 128, numMelBins: 80, dModel: 64,
+            encoderLayers: 2, encoderAttentionHeads: 4, encoderFfnDim: 128,
+            maxSourcePositions: 16, decoderLayers: 2, decoderAttentionHeads: 4,
+            decoderFfnDim: 128, maxTargetPositions: 32
+        )
+        MLXRandom.seed(13)
+        let model = WhisperModel(config: config)
+        eval(model)
+        let features = MLXRandom.uniform(0 ..< 1, [1, 32, 80])  // 32 frames → conv stride 2 → 16
+        let eager = model.model.encoder(features)
+        let compiled = model.encoderForward(features)
+        eval(eager, compiled)
+        let diff = max(abs(eager - compiled)).max().item(Float.self)
+        #expect(diff < 1e-4)
+    }
 }
 
 @Suite("Whisper Network Tests", .serialized)

@@ -1,9 +1,51 @@
 import Foundation
 import HuggingFace
 import MLX
+import MLXFast
 import MLXNN
 import MLXAudioCore
 import MLXLMCommon
+
+/// Process-wide cache of compiled decode steps, keyed by model instance.
+/// Releasing a CompiledFunction (`mlx_detail_compile_erase`) can race graph
+/// teardown on a scheduler worker thread (observed as SIGILL in
+/// `ArrayDesc::~ArrayDesc` with Silero VAD), so entries live for the whole
+/// process; STT models are long-lived singletons in practice.
+private final class WhisperCompiledStepCache: @unchecked Sendable {
+    static let shared = WhisperCompiledStepCache()
+    private let lock = NSLock()
+    private var steps: [ObjectIdentifier: ([MLXArray]) -> [MLXArray]] = [:]
+
+    func step(for model: WhisperModel) -> ([MLXArray]) -> [MLXArray] {
+        let key = ObjectIdentifier(model)
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = steps[key] { return cached }
+        let compiled = model.makeCompiledDecodeStep()
+        steps[key] = compiled
+        return compiled
+    }
+}
+
+/// Process-wide cache of compiled encoder forwards — same lifetime rationale
+/// as `WhisperCompiledStepCache`. The encoder input shape is always the
+/// fixed 30 s window, so one trace per model is replayed for every chunk.
+private final class WhisperEncoderCompileCache: @unchecked Sendable {
+    static let shared = WhisperEncoderCompileCache()
+    private let lock = NSLock()
+    private var forwards: [Int: (MLXArray) -> MLXArray] = [:]
+
+    func forward(for encoder: WhisperEncoder, shape: [Int]) -> (MLXArray) -> MLXArray {
+        let key = ObjectIdentifier(encoder).hashValue &* 31
+            &+ shape.reduce(0) { $0 &* 31 &+ $1 }
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = forwards[key] { return cached }
+        let compiled = compile { [encoder] x in encoder(x) }
+        forwards[key] = compiled
+        return compiled
+    }
+}
 
 public final class WhisperModel: Module, STTGenerationModel {
     public let config: WhisperConfig
@@ -12,6 +54,11 @@ public final class WhisperModel: Module, STTGenerationModel {
     @ModuleInfo(key: "model") var model: WhisperSubmodels
 
     private var tokenizer: WhisperTokenizer?
+
+    /// Opt-in: run each greedy decode step as one compiled fixed-shape graph
+    /// (GPU only). Off by default — FireRedASR2's compiled step was a net
+    /// loss on Mac and a win on iPhone, so measure before enabling.
+    public var useCompiledDecodeStep = false
 
     public init(config: WhisperConfig, generationConfig: WhisperGenerationConfig? = nil) {
         self.config = config
@@ -192,8 +239,14 @@ public final class WhisperModel: Module, STTGenerationModel {
         guard let tokenizer else {
             fatalError("WhisperTokenizer not loaded — call fromPretrained / fromDirectory before generate.")
         }
+        let timingEnabled = ProcessInfo.processInfo.environment["WHISPER_TIMING"] != nil
+        let t0 = CFAbsoluteTimeGetCurrent()
         let features = WhisperAudio.encoderFeatures(audio: audio, nMels: config.numMelBins)
-        let encoderHidden = model.encoder(features)
+        let t1 = CFAbsoluteTimeGetCurrent()
+        let encoderHidden = encoderForward(features)
+        // One sync per chunk buys a clean encoder/decode timing split.
+        eval(encoderHidden)
+        let t2 = CFAbsoluteTimeGetCurrent()
 
         var caches = (0..<config.decoderLayers).map { _ in WhisperLayerCache() }
         // Official Whisper behaviour: when no language is requested, detect it
@@ -217,7 +270,7 @@ public final class WhisperModel: Module, STTGenerationModel {
             caches: &caches
         )
         var logits = model.decoder.projectToVocab(hidden[0, -1])
-        eval(logits)
+        asyncEval(logits)
 
         var generated: [Int] = []
         // Decode-and-diff: re-decode the full token list each step and emit only
@@ -244,45 +297,131 @@ public final class WhisperModel: Module, STTGenerationModel {
             )
         )
 
-        for step in 0..<maxTokens {
-            var stepLogits = logits
-            if step == 0 {
-                if let firstStepMask { stepLogits = stepLogits + firstStepMask }
-            } else if let stepMask {
-                stepLogits = stepLogits + stepMask
-            }
+        if generationParameters.temperature <= 0 {
+            // Greedy with in-graph token feedback: the argmax stays on device
+            // and feeds the next step directly; the host syncs once per block
+            // to check EOT and collect text. Every per-token `.item()` drains
+            // the GPU pipeline; block sync removes that. Side effect:
+            // streaming deltas arrive per block (K tokens), not per token.
+            let feedbackBlock = 8
+            var pending: [MLXArray] = []
+            pending.reserveCapacity(feedbackBlock)
+            var finished = false
 
-            let nextToken = sample(stepLogits, temperature: generationParameters.temperature)
-            if nextToken == tokenizer.endOfTextId { break }
-            generated.append(nextToken)
+            // Opt-in fixed-shape compiled decode step (GPU only). Off by
+            // default — measure before enabling (see OPTIMIZATION_NOTES).
+            let compiledStep = (useCompiledDecodeStep && Device.defaultDevice() == .gpu)
+                ? WhisperCompiledStepCache.shared.step(for: self) : nil
+            var compiledStepActive = compiledStep != nil
 
-            if let onTokenDelta {
-                let textSoFar = tokenizer.decode(tokens: generated)
-                if textSoFar != previousText {
-                    let delta: String
-                    if textSoFar.hasPrefix(previousText) {
-                        delta = String(textSoFar.dropFirst(previousText.count))
-                    } else {
-                        delta = textSoFar
+            var step = 0
+            while step < maxTokens {
+                var stepLogits = logits
+                if step == 0 {
+                    if let firstStepMask { stepLogits = stepLogits + firstStepMask }
+                } else if let stepMask {
+                    stepLogits = stepLogits + stepMask
+                }
+
+                // argMax's dtype differs across MLX versions; normalize for
+                // the embedding lookup.
+                let tokenArr = stepLogits.argMax(axis: -1).asType(.int32).reshaped([1])
+                asyncEval(tokenArr)  // submit without blocking; bounds lazy-graph growth
+                pending.append(tokenArr)
+
+                if pending.count == feedbackBlock || step == maxTokens - 1 {
+                    finished = Self.drainTokenBlock(
+                        pending, endOfTextId: tokenizer.endOfTextId, into: &generated)
+                    pending.removeAll(keepingCapacity: true)
+                    if let onTokenDelta {
+                        let textSoFar = tokenizer.decode(tokens: generated)
+                        if textSoFar != previousText {
+                            let delta: String
+                            if textSoFar.hasPrefix(previousText) {
+                                delta = String(textSoFar.dropFirst(previousText.count))
+                            } else {
+                                delta = textSoFar
+                            }
+                            onTokenDelta(delta)
+                            previousText = textSoFar
+                        }
                     }
-                    onTokenDelta(delta)
-                    previousText = textSoFar
+                    if generated.count % 256 < feedbackBlock { Memory.clearCache() }
+                    if finished { break }
+                }
+
+                let position = promptIds.count + step
+                if compiledStepActive, let compiledStep {
+                    if let compiledLogits = decodeOneStepCompiled(
+                        tokenArr.reshaped([1, 1]), caches: &caches,
+                        position: position, compiledStep: compiledStep
+                    ) {
+                        logits = compiledLogits
+                    } else {
+                        // One-shot fallback: later steps use the plain path.
+                        compiledStepActive = false
+                    }
+                }
+                if !compiledStepActive {
+                    hidden = model.decoder(
+                        tokens: tokenArr.reshaped([1, 1]),
+                        startPosition: position,
+                        encoderHidden: encoderHidden,
+                        caches: &caches
+                    )
+                    logits = model.decoder.projectToVocab(hidden[0, -1])
+                }
+                step += 1
+            }
+        } else {
+            for step in 0..<maxTokens {
+                var stepLogits = logits
+                if step == 0 {
+                    if let firstStepMask { stepLogits = stepLogits + firstStepMask }
+                } else if let stepMask {
+                    stepLogits = stepLogits + stepMask
+                }
+
+                let nextToken = sample(stepLogits, temperature: generationParameters.temperature)
+                if nextToken == tokenizer.endOfTextId { break }
+                generated.append(nextToken)
+
+                if let onTokenDelta {
+                    let textSoFar = tokenizer.decode(tokens: generated)
+                    if textSoFar != previousText {
+                        let delta: String
+                        if textSoFar.hasPrefix(previousText) {
+                            delta = String(textSoFar.dropFirst(previousText.count))
+                        } else {
+                            delta = textSoFar
+                        }
+                        onTokenDelta(delta)
+                        previousText = textSoFar
+                    }
+                }
+
+                let position = promptIds.count + step
+                let tokenArray = MLXArray([Int32(nextToken)]).expandedDimensions(axis: 0)
+                hidden = model.decoder(
+                    tokens: tokenArray,
+                    startPosition: position,
+                    encoderHidden: encoderHidden,
+                    caches: &caches
+                )
+                logits = model.decoder.projectToVocab(hidden[0, -1])
+                eval(logits)
+                if generated.count % 256 == 0 {
+                    Memory.clearCache()
                 }
             }
+        }
 
-            let position = promptIds.count + step
-            let tokenArray = MLXArray([Int32(nextToken)]).expandedDimensions(axis: 0)
-            hidden = model.decoder(
-                tokens: tokenArray,
-                startPosition: position,
-                encoderHidden: encoderHidden,
-                caches: &caches
-            )
-            logits = model.decoder.projectToVocab(hidden[0, -1])
-            eval(logits)
-            if generated.count % 256 == 0 {
-                Memory.clearCache()
-            }
+        if timingEnabled {
+            let t3 = CFAbsoluteTimeGetCurrent()
+            let line = String(
+                format: "TIMING chunk: mel=%.3fs enc=%.3fs dec=%.3fs tokens=%d\n",
+                t1 - t0, t2 - t1, t3 - t2, generated.count)
+            FileHandle.standardError.write(line.data(using: .utf8)!)
         }
 
         let text = tokenizer.decode(tokens: generated)
@@ -328,6 +467,152 @@ public final class WhisperModel: Module, STTGenerationModel {
         return categorical(scaled).item(Int.self)
     }
 
+    /// Read back one block of device-side tokens and append to `generated`,
+    /// stopping at EOT. The in-graph feedback loop may have computed up to
+    /// K-1 steps past EOT; those tokens are discarded here. Returns true when
+    /// EOT was hit.
+    static func drainTokenBlock(
+        _ pending: [MLXArray],
+        endOfTextId: Int,
+        into generated: inout [Int]
+    ) -> Bool {
+        guard !pending.isEmpty else { return false }
+        let block = concatenated(pending, axis: -1).asArray(Int32.self)
+        for t in block {
+            if Int(t) == endOfTextId { return true }
+            generated.append(Int(t))
+        }
+        return false
+    }
+
+    // MARK: - Compiled decode step (opt-in)
+
+    /// Encoder forward, compiled on GPU. The input shape is always the fixed
+    /// 30 s window, so one trace is replayed for every chunk; CPU falls back
+    /// to eager (MLX has no CPU compile backend).
+    func encoderForward(_ features: MLXArray) -> MLXArray {
+        guard Device.defaultDevice() == .gpu else { return model.encoder(features) }
+        return WhisperEncoderCompileCache.shared
+            .forward(for: model.encoder, shape: features.shape)(features)
+    }
+
+    /// Number of leading entries in the compiled-step input layout before the
+    /// per-layer arrays (token, posRow, writeMask, attnMask).
+    private var compiledStepHeaderCount: Int { 4 }
+
+    /// Compile the whole decode step into a single fixed-shape graph.
+    /// Step-dependent values are passed as input arrays so the graph
+    /// structure is identical at every step (mirrors FireRedASR2's compiled
+    /// step):
+    /// - `arrays[0]`: token `[1, 1]` int32
+    /// - `arrays[1]`: position-embedding row for the current position
+    ///   `[1, 1, dModel]`
+    /// - `arrays[2]`: write mask `[1, 1, maxT, 1]` bool (true at the write
+    ///   position) — KV append becomes `MLX.where(writeMask, newK, keys)`
+    ///   instead of a slice assignment whose bounds would re-trace the graph
+    /// - `arrays[3]`: additive attention mask `[1, 1, 1, maxT]` (0 at valid
+    ///   positions, -1e9 beyond) — attention runs over the full buffer
+    /// - then per layer: self K buffer, self V buffer, cross K, cross V
+    ///
+    /// Outputs: `[logits]` followed by the updated self K/V buffer per layer.
+    func makeCompiledDecodeStep() -> ([MLXArray]) -> [MLXArray] {
+        let n = config.decoderLayers
+        let header = compiledStepHeaderCount
+        return compile { [self] arrays in
+            let token = arrays[0]
+            let posRow = arrays[1]
+            let writeMask = arrays[2]
+            let attnMask = arrays[3]
+
+            var h = model.decoder.embedTokens(token) + posRow
+            var updatedKeys: [MLXArray] = []
+            var updatedValues: [MLXArray] = []
+            updatedKeys.reserveCapacity(n)
+            updatedValues.reserveCapacity(n)
+            for index in 0 ..< n {
+                let layer = model.decoder.layers[index]
+                let keys = arrays[header + index]
+                let values = arrays[header + n + index]
+                let crossK = arrays[header + 2 * n + index]
+                let crossV = arrays[header + 3 * n + index]
+
+                var residual = h
+                var x = layer.selfAttnLayerNorm(h)
+                let (q, newK, newV) = layer.selfAttn.projectQKV(x)
+                // Static-shape KV append: the write position is data (the
+                // one-hot mask), so the graph shape never changes per step.
+                let keysOut = MLX.where(writeMask, newK, keys)
+                let valuesOut = MLX.where(writeMask, newV, values)
+                updatedKeys.append(keysOut)
+                updatedValues.append(valuesOut)
+                let selfOut = MLXFast.scaledDotProductAttention(
+                    queries: q, keys: keysOut, values: valuesOut,
+                    scale: layer.selfAttn.scaling, mask: .array(attnMask))
+                h = residual + layer.selfAttn.outProj(
+                    selfOut.transposed(0, 2, 1, 3).reshaped([1, 1, layer.selfAttn.embedDim]))
+
+                residual = h
+                x = layer.encoderAttnLayerNorm(h)
+                let cq = layer.encoderAttn.qProj(x)
+                    .reshaped([1, 1, layer.encoderAttn.numHeads, layer.encoderAttn.headDim])
+                    .transposed(0, 2, 1, 3)
+                let crossOut = MLXFast.scaledDotProductAttention(
+                    queries: cq, keys: crossK, values: crossV,
+                    scale: layer.encoderAttn.scaling, mask: .none)
+                h = residual + layer.encoderAttn.outProj(
+                    crossOut.transposed(0, 2, 1, 3).reshaped([1, 1, layer.encoderAttn.embedDim]))
+
+                residual = h
+                x = layer.finalLayerNorm(h)
+                h = residual + layer.fc2(gelu(layer.fc1(x)))
+            }
+            h = model.decoder.layerNorm(h)
+            let logits = model.decoder.projectToVocab(h[0, -1])
+            // Output layout: [logits, K_0..K_{n-1}, V_0..V_{n-1}] — must
+            // match `decodeOneStepCompiled`, which reassigns the caches.
+            return [logits] + updatedKeys + updatedValues
+        }
+    }
+
+    /// Run one compiled decode step; `caches` is updated with the buffers
+    /// returned by the graph. Returns `nil` on any shape surprise (the caller
+    /// falls back to the plain path).
+    func decodeOneStepCompiled(
+        _ token: MLXArray,
+        caches: inout [WhisperLayerCache],
+        position: Int,
+        compiledStep: ([MLXArray]) -> [MLXArray]
+    ) -> MLXArray? {
+        let n = config.decoderLayers
+        let maxT = config.maxTargetPositions
+        guard caches.allSatisfy({ $0.selfKeys != nil && $0.crossKeys != nil }) else {
+            return nil
+        }
+        let decoder = model.decoder
+        let posRow = decoder.embedPositions(MLXArray([Int32(position)])).expandedDimensions(axis: 0)
+        let steps = MLXArray((0 ..< maxT).map(Int32.init))
+        let writeMask = (steps .== Int32(position)).reshaped([1, 1, maxT, 1])
+        let attnMask = MLX.where(
+            steps .<= Int32(position), MLXArray(Float(0)), MLXArray(Float(-1e9))
+        ).reshaped([1, 1, 1, maxT])
+
+        var inputs: [MLXArray] = [token, posRow, writeMask, attnMask]
+        inputs.reserveCapacity(compiledStepHeaderCount + 4 * n)
+        for c in caches { inputs.append(c.selfKeys!) }
+        for c in caches { inputs.append(c.selfValues!) }
+        for c in caches { inputs.append(c.crossKeys!) }
+        for c in caches { inputs.append(c.crossValues!) }
+
+        let outputs = compiledStep(inputs)
+        guard outputs.count == 1 + 2 * n else { return nil }
+        for index in 0 ..< n {
+            caches[index].selfKeys = outputs[1 + index]
+            caches[index].selfValues = outputs[1 + n + index]
+            caches[index].selfLen += 1
+        }
+        return outputs[0]
+    }
+
     /// Additive logit mask: `-1e9` at each suppressed token id and at every
     /// index from `fromIndex` on, zero elsewhere. Precomputed once per chunk
     /// and reused across decode steps.
@@ -360,10 +645,58 @@ public final class WhisperModel: Module, STTGenerationModel {
     }
 
     static func sanitize(weights: [String: MLXArray], config: WhisperConfig) -> [String: MLXArray] {
+        let remapped: [String: MLXArray]
         switch detectFormat(weights) {
-        case .huggingFace: return sanitizeHuggingFace(weights)
-        case .mlxWhisper: return sanitizeMlxWhisper(weights)
+        case .huggingFace: remapped = sanitizeHuggingFace(weights)
+        case .mlxWhisper: remapped = sanitizeMlxWhisper(weights)
         }
+        return fuseDecoderSelfAttentionQKV(remapped, config: config)
+    }
+
+    /// Fuse decoder self-attention q/k/v projections into `w_qkv` (one matmul
+    /// per step instead of three). Handles both plain and quantized
+    /// checkpoints (QuantizedLinear packs along the input dim, so axis-0
+    /// concatenation of weight/scales/biases is valid). Runs at load time;
+    /// the on-disk format is unchanged. Mirrors `FireRedASR2Model`'s fusion.
+    static func fuseDecoderSelfAttentionQKV(
+        _ weights: [String: MLXArray], config: WhisperConfig
+    ) -> [String: MLXArray] {
+        var out = weights
+        for layer in 0 ..< config.decoderLayers {
+            let base = "model.decoder.layers.\(layer).self_attn."
+            guard let qWeight = out[base + "q_proj.weight"],
+                  let kWeight = out[base + "k_proj.weight"],
+                  let vWeight = out[base + "v_proj.weight"]
+            else { continue }
+            out[base + "w_qkv.weight"] = MLX.concatenated([qWeight, kWeight, vWeight], axis: 0)
+            out.removeValue(forKey: base + "q_proj.weight")
+            out.removeValue(forKey: base + "k_proj.weight")
+            out.removeValue(forKey: base + "v_proj.weight")
+
+            // Whisper's k_proj has no bias; the fused bias fills that
+            // segment with zeros.
+            if let qBias = out[base + "q_proj.bias"], let vBias = out[base + "v_proj.bias"] {
+                out[base + "w_qkv.bias"] = MLX.concatenated(
+                    [qBias, MLXArray.zeros(like: qBias), vBias], axis: 0)
+                out.removeValue(forKey: base + "q_proj.bias")
+                out.removeValue(forKey: base + "v_proj.bias")
+            }
+            if let qScales = out[base + "q_proj.scales"],
+               let kScales = out[base + "k_proj.scales"],
+               let vScales = out[base + "v_proj.scales"],
+               let qBiases = out[base + "q_proj.biases"],
+               let kBiases = out[base + "k_proj.biases"],
+               let vBiases = out[base + "v_proj.biases"]
+            {
+                out[base + "w_qkv.scales"] = MLX.concatenated([qScales, kScales, vScales], axis: 0)
+                out[base + "w_qkv.biases"] = MLX.concatenated([qBiases, kBiases, vBiases], axis: 0)
+                for proj in ["q_proj", "k_proj", "v_proj"] {
+                    out.removeValue(forKey: base + "\(proj).scales")
+                    out.removeValue(forKey: base + "\(proj).biases")
+                }
+            }
+        }
+        return out
     }
 
     private static func sanitizeHuggingFace(_ weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -572,10 +905,18 @@ public final class WhisperModel: Module, STTGenerationModel {
                 guard module is Linear || path.hasSuffix("decoder.embed_tokens") else {
                     return nil
                 }
-                if sanitized["\(path).scales"] != nil {
-                    return perLayerQuant.quantization(layer: path)?.asTuple
+                guard sanitized["\(path).scales"] != nil else { return nil }
+                // The fused `self_attn.w_qkv`: newer configs carry an exact
+                // override; legacy configs enumerate q/k/v_proj separately,
+                // so fall back to the constituents' settings (identical in
+                // every recipe).
+                if path.hasSuffix("self_attn.w_qkv"),
+                   perLayerQuant.perLayerQuantization[path] == nil
+                {
+                    let legacy = path.replacingOccurrences(of: "w_qkv", with: "q_proj")
+                    return perLayerQuant.quantization(layer: legacy)?.asTuple
                 }
-                return nil
+                return perLayerQuant.quantization(layer: path)?.asTuple
             }
         }
 
