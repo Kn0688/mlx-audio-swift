@@ -1729,7 +1729,55 @@ sherpa-onnx 的 Whisper 部署配方是 encoder int8 + decoder int4,FireRed 的
   加载侧的 `w_qkv→q_proj` 回退映射会把 4bit 覆盖顶成 8bit(shape mismatch
   报错);已改为"精确键优先,缺失才回退"(兼容旧配置)。
 
-## 二十、可上游化的 PR 清单(按优先级,2026-08-26)
+## 二十、FireRedASR 第三轮:encoder SDPA 融合 + 串行 beamFold(2026-08-28)
+
+十七节宣布收官后,又从外部资料(KV cache 量化、WhisperKit/ANE 路线)
+反查出两条**无损**的剩余空间并落地。Mac bench:4×30s 中文(共 120s),
+`Kn90688/mlx-fireredasr`(8e4d),beam3 + warmup。
+
+### 1. encoder rel-pos attention:relShift gather 化 + SDPA 融合
+
+原实现每层手工 `q·kᵀ + relShift(q·pᵀ)` → softmax → `·v`,relShift
+是 concat+reshape+切片的数据搬运链(每层 ~17MB × 16 层),softmax
+中间体 `[B,H,T,T]` 也要落显存再读回。推导发现 relShift 的切片结果
+是纯置换:**`BD[i,j] = raw[i, j+T-i]`**(对 j∈[0,T) 恒成立,i 不进位)。
+于是:
+
+- `bdIndices = j + T - i`([1,1,T,T] int32,与内容无关,encoder 每次
+  forward 建一次、16 层共享,`takeAlong` 沿末轴 gather,广播不物化);
+- softmax scale 折进 qV 分支(`qV*scale` 后再与 p 点积),BD 直接就是
+  加性 mask;
+- 整步换成 `MLXFast.scaledDotProductAttention(qU, k, v, scale, mask)`,
+  softmax+·V 融进一个 kernel。
+
+数学上与原式完全等价,差异只剩融合 kernel 的浮点重排。
+
+### 2. 串行 beam search 的 cross-KV beam 共享(beamFold)
+
+串行路径历史遗留:cross-KV 仍按 beam tile(`MLX.repeated`),每步
+cross-attn 把同一份 KV 读 beamCount 遍。批量路径的 beamFold(beam 折进
+query 序列轴)机制现成,串行直接复用:去掉 tile,`decodeOneStepBuffered`
+与 `makeCompiledDecodeStep` 传 `crossBeamFold = beamCount`。reshape 级
+等价变换。受益场景:短音频整段转写、batch=1 的串行解码(demo 原
+2100MB 内存护栏降级串行的机制已随护栏一并移除——beam4 + fp16 KV
+后峰值已远离 jetsam 线,护栏失去存在意义)。
+
+### 结果(Mac,120s 中文,beam3)
+
+| | RTF | 推理耗时 |
+|---|---|---|
+| 优化前 | 0.0813 | 9.8s |
+| 优化后 | 0.0589~0.0629 | 7.1~7.5s |
+
+端到端 **-22~-28%**(30s 短段 encoder 占比高,encoder 融合吃满收益)。
+beam1 同步验证 0.0375。文本:4 段中 3 段有个别字差异(SDPA 浮点重排
+翻转了近平分 beam,如"top→target"、补回句首"先"),token 数 ±3 以内,
+无语义变化;重复运行逐字一致(确定性)。
+
+真机预期:encoder 约占批量管线 30%,融合主要省带宽与中间体,真机
+encoder 侧收益待真机验证;串行 beamFold 只在护栏降级/短音频场景生效。
+
+## 二十一、可上游化的 PR 清单(按优先级,2026-08-26)
 
 从本 fork 已落地的改动里筛出对上游(Blaizzy/mlx-audio-swift)有价值、
 可独立成 PR 的项。共同前提:**先 fetch 上游 main 确认没有等价改动**,
