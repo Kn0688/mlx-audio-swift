@@ -1739,18 +1739,27 @@ sherpa-onnx 的 Whisper 部署配方是 encoder int8 + decoder int4,FireRed 的
 
 原实现每层手工 `q·kᵀ + relShift(q·pᵀ)` → softmax → `·v`,relShift
 是 concat+reshape+切片的数据搬运链(每层 ~17MB × 16 层),softmax
-中间体 `[B,H,T,T]` 也要落显存再读回。推导发现 relShift 的切片结果
-是纯置换:**`BD[i,j] = raw[i, j+T-i]`**(对 j∈[0,T) 恒成立,i 不进位)。
-于是:
+中间体 `[B,H,T,T]` 也要落显存再读回。relShift 的切片结果是纯置换:
+**`BD[i,j] = raw[i, j+(T-1)-i]`**(对 j∈[0,T) 恒成立)。于是:
 
-- `bdIndices = j + T - i`([1,1,T,T] int32,与内容无关,encoder 每次
-  forward 建一次、16 层共享,`takeAlong` 沿末轴 gather,广播不物化);
+- `bdIndices = j + (T-1) - i`([1,1,T,T] int32,与内容无关,encoder
+  每次 forward 建一次、16 层共享,`takeAlong` 沿末轴 gather,广播不
+  物化);
 - softmax scale 折进 qV 分支(`qV*scale` 后再与 p 点积),BD 直接就是
   加性 mask;
 - 整步换成 `MLXFast.scaledDotProductAttention(qU, k, v, scale, mask)`,
   softmax+·V 融进一个 kernel。
 
-数学上与原式完全等价,差异只剩融合 kernel 的浮点重排。
+> **修正(2026-08-29):本节初版把公式写成 `j+T-i`,off by one**——
+> 第 i 行整体右移一帧(相对位置错 40ms),最后一列还越界读了未定义
+> 内存。长音频上输出因此缩短 ~5%、vs-onnx 相似度降 ~1pp(全部差异
+> 集中在笑声/填充词和音译词,曾误判为"浮点重排翻转近平分 beam")。
+> 已修正为 `j+(T-1)-i` 并补了逐元素对照测试
+> (`relShiftGatherMatchesOriginalRelShift`);修正后 PyTorch 官方
+> encoder 与 MLX encoder 逐层 cos = 1.000000,全 encoder cos 0.9944
+> (剩余为 fp32 CPU/GPU 累计噪声),2min 文本与 pre-round-3 9/10 段
+> 逐字一致。教训:**"数学等价"的推导必须配逐元素数值验证**,只靠
+> 端到端文本"看起来差不多"会让一个符号错误混过去。
 
 ### 2. 串行 beam search 的 cross-KV beam 共享(beamFold)
 
@@ -1811,9 +1820,11 @@ Mac 结果(4×30s,beam3):串行 RTF 0.0605 → **0.0404(-33%)**;
 - 注意:不同代码版本/机器间的文本差异(0.96~0.99)远大于量化
   本身的扰动(0.9997)——int8 翻转率 ~0.03%,低于模型自身数值
   噪声,统计上不可分辨。
-- 排查插曲:曾发现新代码输出比旧构建少 ~5% 字符,定位为 encoder
-  SDPA 融合的浮点重排在笑声/重复语气词区域翻转了近平分 beam
-  ("哈哈哈"串长度、填充词),非内容丢失,也非量化引入。
+- 排查插曲(已翻案):曾发现新代码输出比旧构建少 ~5% 字符,当时
+  误判为"SDPA 浮点重排在笑声/填充词区域翻转近平分 beam"。真实根因
+  是 relShift gather 公式的 off-by-one(见本节开头的修正块)——这
+  也解释了为什么"笑声"区域差异最大:相对位置错一帧主要扰乱高度
+  重复的 token 序列。修复后该差异消失。
 - 与 compiled step 互斥( compiled 图无量化 KV 输入);compiled
   step 真机实测 RTF 0.144(dense),双端净负,维持默认关。
 

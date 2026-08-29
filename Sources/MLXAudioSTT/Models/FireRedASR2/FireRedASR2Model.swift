@@ -5,9 +5,9 @@ import MLXAudioCore
 import MLXLMCommon
 import MLXNN
 
-final class FireRedASR2Conv2dSubsampling: Module {
+public final class FireRedASR2Conv2dSubsampling: Module {
     let subsampling: Int
-    let context: Int
+    public let context: Int
 
     @ModuleInfo(key: "conv1") var conv1: Conv2d
     @ModuleInfo(key: "conv2") var conv2: Conv2d
@@ -34,7 +34,7 @@ final class FireRedASR2Conv2dSubsampling: Module {
         self._out.wrappedValue = Linear(outChannels * subsampleIdim, dModel)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    public func callAsFunction(_ x: MLXArray) -> MLXArray {
         var y = x.expandedDimensions(axis: 3)
         y = relu(conv1(y))
         y = relu(conv2(y))
@@ -50,7 +50,7 @@ final class FireRedASR2Conv2dSubsampling: Module {
     }
 }
 
-final class FireRedASR2RelPositionalEncoding {
+public final class FireRedASR2RelPositionalEncoding {
     let pe: MLXArray
 
     init(dModel: Int, maxLen: Int = 5000) {
@@ -84,7 +84,7 @@ final class FireRedASR2RelPositionalEncoding {
         self.pe = encoding.expandedDimensions(axis: 0)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    public func callAsFunction(_ x: MLXArray) -> MLXArray {
         let total = pe.shape[1]
         let length = x.shape[1]
         let start = total / 2 - length + 1
@@ -154,7 +154,7 @@ final class FireRedASR2ConformerConvolution: Module {
     }
 }
 
-final class FireRedASR2RelPosMultiHeadAttention: Module {
+public final class FireRedASR2RelPosMultiHeadAttention: Module {
     let nHead: Int
     let dK: Int
     let scale: Float
@@ -190,15 +190,17 @@ final class FireRedASR2RelPosMultiHeadAttention: Module {
 
     /// Gather indices implementing `relShift` on the `[B, nHead, T, 2T-1]`
     /// BD scores without the concat/reshape/slice data movement: the shifted
-    /// band is `BD[i, j] = raw[i, j + T - i]`, a pure row-dependent gather
+    /// band is `BD[i, j] = raw[i, j + (T-1) - i]`, a pure row-dependent gather
     /// whose indices are content-independent and shared by every encoder
     /// layer at a given T. Shape `[1, 1, T, T]`; `takeAlong` broadcasts it
-    /// over the batch/head axes.
-    static func relShiftIndices(_ t: Int) -> MLXArray {
+    /// over the batch/head axes. (Verified element-for-element against the
+    /// original concat/reshape relShift — an earlier `j + T - i` version was
+    /// off by one frame and subtly degraded encoder outputs.)
+    public static func relShiftIndices(_ t: Int) -> MLXArray {
         let r = MLXArray((0..<t).map { Int32($0) })
-        // idx[i, j] = j + T - i
+        // idx[i, j] = j + (T-1) - i
         let idx = r.expandedDimensions(axis: 0)
-            + (MLXArray(Int32(t)) - r).expandedDimensions(axis: 1)
+            + (MLXArray(Int32(t - 1)) - r).expandedDimensions(axis: 1)
         return idx.reshaped([1, 1, t, t])
     }
 
@@ -248,7 +250,7 @@ final class FireRedASR2RelPosMultiHeadAttention: Module {
     }
 }
 
-final class FireRedASR2ConformerBlock: Module {
+public final class FireRedASR2ConformerBlock: Module {
     @ModuleInfo(key: "ffn1") var ffn1: FireRedASR2ConformerFeedForward
     @ModuleInfo(key: "mhsa") var mhsa: FireRedASR2RelPosMultiHeadAttention
     @ModuleInfo(key: "conv") var conv: FireRedASR2ConformerConvolution
@@ -263,7 +265,7 @@ final class FireRedASR2ConformerBlock: Module {
         self._layerNorm.wrappedValue = LayerNorm(dimensions: dModel)
     }
 
-    func callAsFunction(_ x: MLXArray, posEmb: MLXArray, bdIndices: MLXArray) -> MLXArray {
+    public func callAsFunction(_ x: MLXArray, posEmb: MLXArray, bdIndices: MLXArray) -> MLXArray {
         var y = MLXArray(Float(0.5)) * x + MLXArray(Float(0.5)) * ffn1(x)
         y = mhsa(y, k: y, v: y, posEmb: posEmb, bdIndices: bdIndices)
         y = conv(y)
@@ -272,11 +274,11 @@ final class FireRedASR2ConformerBlock: Module {
     }
 }
 
-final class FireRedASR2Encoder: Module {
-    @ModuleInfo(key: "input_preprocessor") var inputPreprocessor: FireRedASR2Conv2dSubsampling
-    @ModuleInfo(key: "layer_stack") var layerStack: [FireRedASR2ConformerBlock]
+public final class FireRedASR2Encoder: Module {
+    @ModuleInfo(key: "input_preprocessor") public var inputPreprocessor: FireRedASR2Conv2dSubsampling
+    @ModuleInfo(key: "layer_stack") public var layerStack: [FireRedASR2ConformerBlock]
 
-    let positionalEncoding: FireRedASR2RelPositionalEncoding
+    public let positionalEncoding: FireRedASR2RelPositionalEncoding
 
     init(config: FireRedASR2Config) {
         self._inputPreprocessor.wrappedValue = FireRedASR2Conv2dSubsampling(
@@ -1800,18 +1802,18 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
     /// Timing breakdown of the most recent `generateBatch` call.
     public private(set) var lastBatchTiming: FireRedASR2BatchTiming?
 
-    @ModuleInfo(key: "encoder") var encoder: FireRedASR2Encoder
+    @ModuleInfo(key: "encoder") public var encoder: FireRedASR2Encoder
     @ModuleInfo(key: "decoder") var decoder: FireRedASR2TransformerDecoder
 
     var tokenizer: FireRedASR2Tokenizer?
     private let cmvnStats = FireRedASR2CMVNStats()
 
-    var cmvnMeans: MLXArray? {
+    public var cmvnMeans: MLXArray? {
         get { cmvnStats.means }
         set { cmvnStats.means = newValue }
     }
 
-    var cmvnIstd: MLXArray? {
+    public var cmvnIstd: MLXArray? {
         get { cmvnStats.istd }
         set { cmvnStats.istd = newValue }
     }

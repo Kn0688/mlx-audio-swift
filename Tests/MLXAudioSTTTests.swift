@@ -4318,6 +4318,32 @@ struct FireRedASR2Tests {
         }
     }
 
+    @Test func relShiftGatherMatchesOriginalRelShift() {
+        // The gather indices must reproduce the original concat/reshape
+        // relShift element-for-element: BD[i, j] = raw[i, j + (T-1) - i].
+        // (An earlier j+T-i version was off by one frame and degraded the
+        // encoder; this guards the exact formula.)
+        MLXRandom.seed(42)
+        let (batch, heads, t1) = (2, 3, 7)
+        let t2 = 2 * t1 - 1
+        let raw = MLXRandom.normal([batch, heads, t1, t2])
+
+        // Original concat/reshape/slice relShift (reference).
+        let zeroPad = MLXArray.zeros([batch, heads, t1, 1], type: Float.self)
+        var padded = MLX.concatenated([zeroPad, raw], axis: -1)
+        padded = padded.reshaped([batch, heads, t2 + 1, t1])
+        var shifted = padded[0..., 0..., 1..<(t2 + 1), 0...]
+        shifted = shifted.reshaped([batch, heads, t1, t2])
+        let reference = shifted[0..., 0..., 0..., 0..<(t2 / 2 + 1)]
+
+        let indices = FireRedASR2RelPosMultiHeadAttention.relShiftIndices(t1)
+        let gathered = takeAlong(raw, indices, axis: -1)
+
+        #expect(reference.shape == gathered.shape)
+        let maxDiff = MLX.max(MLX.abs(reference - gathered)).item(Float.self)
+        #expect(maxDiff == 0, "relShift gather mismatch: \(maxDiff)")
+    }
+
     @Test func quantizedCrossKVMatchesDense() {
         MLXRandom.seed(42)
         // dK = dModel / nHead must be a multiple of the quantization group

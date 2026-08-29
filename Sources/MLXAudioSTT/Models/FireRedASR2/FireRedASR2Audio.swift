@@ -1,7 +1,7 @@
 import MLX
 import MLXAudioCore
 
-enum FireRedASR2Audio {
+public enum FireRedASR2Audio {
     static let sampleRate = 16000
     static let frameLength = 400
     static let hopLength = 160
@@ -21,7 +21,7 @@ enum FireRedASR2Audio {
         melScale: .htk
     )
 
-    static func extractFbank(_ audio: MLXArray) -> MLXArray {
+    public static func extractFbank(_ audio: MLXArray) -> MLXArray {
         var waveform = audio
         if waveform.ndim > 1 {
             waveform = waveform.mean(axis: -1)
@@ -51,7 +51,7 @@ enum FireRedASR2Audio {
         )
     }
 
-    static func applyCMVN(
+    public static func applyCMVN(
         _ features: MLXArray,
         means: MLXArray,
         istd: MLXArray
