@@ -1758,8 +1758,10 @@ sherpa-onnx 的 Whisper 部署配方是 encoder int8 + decoder int4,FireRed 的
 > (`relShiftGatherMatchesOriginalRelShift`);修正后 PyTorch 官方
 > encoder 与 MLX encoder 逐层 cos = 1.000000,全 encoder cos 0.9944
 > (剩余为 fp32 CPU/GPU 累计噪声),2min 文本与 pre-round-3 9/10 段
-> 逐字一致。教训:**"数学等价"的推导必须配逐元素数值验证**,只靠
-> 端到端文本"看起来差不多"会让一个符号错误混过去。
+> 逐字一致;**3h48 全量与 pre-round-3 相似度 0.9999、字符数完全
+> 一致(68287),vs-onnx 回到 0.9184**。教训:**"数学等价"的推导
+> 必须配逐元素数值验证**,只靠端到端文本"看起来差不多"会让一个
+> 符号错误混过去。
 
 ### 2. 串行 beam search 的 cross-KV beam 共享(beamFold)
 
