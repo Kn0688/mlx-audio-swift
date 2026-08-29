@@ -1833,6 +1833,28 @@ Mac 结果(4×30s,beam3):串行 RTF 0.0605 → **0.0404(-33%)**;
 部署:库内保持 opt-in(`crossKVQuantizeBits`,上游友好),demo
 默认开启。
 
+### 4. encoder 上 ANE(CoreML)spike 结论:不上(2026-08-29)
+
+为评估"encoder 迁 ANE"做了完整可行性验证:官方 PyTorch 权重
++ coremltools 转 fp16 静态形状(T=2000,20s 段)模型。
+
+- 转换链坑位记录(复用价值):pos_emb 动态切片要预计算为 buffer;
+  relShift 的 view_as/NumToTensor 链改预计算 gather;torch.tensor(
+  size) 与 view 的 tensor 形状参数(c*d)要用 flatten 替代。
+- 精度:CoreML fp16 vs torch fp32 cos 0.999991,可用。
+- **速度(Mac,20s 段):MLX GPU 257ms > CoreML(ALL)324ms >
+  CoreML(CPU)472ms——CoreML 比现状慢 26%**。
+- 致命伤:VAD 段平均 ~8s,静态 20s 模型对短段浪费 ~2 倍(MLX 按
+  实际长度计费);补齐要 4 档 bucket 模型,单档包已 1.3GB。
+- 结论:Mac 无收益,真机 ANE 也不会更快(~450ms/段的 MLX 现状
+  难以撼动),仅剩省电降温的二阶价值,不够抵集成成本。转换脚本
+  留存于 .scratch/convert_coreml.py,MLX 宽 M 量化 GEMM 修复或 ANE
+  代际提升后可重估。
+
+副产出:对齐 PyTorch 参考时逼出了第 1 节的 relShift off-by-one
+(已修复),并新增 dumpenc 工具(fbank/encoder 中间层 npy 导出)
+与 encoder 各层的 public 只读访问。
+
 ## 二十一、可上游化的 PR 清单(按优先级,2026-08-26)
 
 从本 fork 已落地的改动里筛出对上游(Blaizzy/mlx-audio-swift)有价值、
