@@ -133,7 +133,7 @@ final class Transcriber: ObservableObject {
 
     // MARK: - Model management
 
-    func ensureModel(_ kind: DemoModel, beamSize: Int, batchSize: Int = 1, useCompiledStep: Bool = false) async throws {
+    func ensureModel(_ kind: DemoModel, beamSize: Int, batchSize: Int = 1, useCompiledStep: Bool = false, crossKVQuantizeBits: Int? = nil) async throws {
         if loadedModel == kind, model != nil { return }
         unload()
 
@@ -201,7 +201,7 @@ final class Transcriber: ObservableObject {
 
         if let fr = loaded as? FireRedASR2Model {
             step("预热模型…")
-            await Task.detached { fr.warmUp(beamSize: beamSize) }.value
+            await Task.detached { fr.warmUp(beamSize: beamSize, crossKVQuantizeBits: crossKVQuantizeBits) }.value
             if batchSize > 1 {
                 // The batched decode path uses shapes the serial warmup never
                 // touches; its cold Metal pipeline compile costs ~30 s. The
@@ -209,7 +209,8 @@ final class Transcriber: ObservableObject {
                 await Task.detached {
                     fr.warmUpBatch(
                         beamSize: beamSize, segmentCount: batchSize,
-                        useCompiledStep: useCompiledStep)
+                        useCompiledStep: useCompiledStep,
+                        crossKVQuantizeBits: crossKVQuantizeBits)
                 }.value
             }
             log.log("warmup done")
@@ -285,7 +286,7 @@ final class Transcriber: ObservableObject {
 
     // MARK: - Transcription
 
-    func transcribe(url: URL, kind: DemoModel, beamSize: Int, batchSize: Int = 1, useCompiledStep: Bool = false) async {
+    func transcribe(url: URL, kind: DemoModel, beamSize: Int, batchSize: Int = 1, useCompiledStep: Bool = false, useQuantizedCrossKV: Bool = false) async {
         guard !isBusy else { return }
         isBusy = true
         defer {
@@ -295,7 +296,8 @@ final class Transcriber: ObservableObject {
         result = ""
         stats = ""
         progress = 0
-        log.log("transcribe start: \(url.lastPathComponent), model=\(kind.rawValue), beam=\(beamSize), batch=\(batchSize), compiled=\(useCompiledStep)")
+        let qkvBits: Int? = useQuantizedCrossKV ? 8 : nil
+        log.log("transcribe start: \(url.lastPathComponent), model=\(kind.rawValue), beam=\(beamSize), batch=\(batchSize), compiled=\(useCompiledStep), qkv8=\(useQuantizedCrossKV)")
         log.log("device: \(AppLogger.deviceInfo())")
 
         // Ask the system for extra time if the user locks the screen or
@@ -311,7 +313,7 @@ final class Transcriber: ObservableObject {
 
         do {
             await probeMLX()
-            try await ensureModel(kind, beamSize: beamSize, batchSize: batchSize, useCompiledStep: useCompiledStep)
+            try await ensureModel(kind, beamSize: beamSize, batchSize: batchSize, useCompiledStep: useCompiledStep, crossKVQuantizeBits: qkvBits)
             guard let model else { return }
             logMemory("after model load")
             progress = 0
@@ -358,7 +360,7 @@ final class Transcriber: ObservableObject {
                 log.log("short clip, full decode")
                 step("转写中…")
                 let audio = try StreamingAudioLoader.readSlice(pcm, offset: 0, count: pcm.samples)
-                let (text, secs) = await decodeSegment(audio, index: 0, model: model, beamSize: beamSize)
+                let (text, secs) = await decodeSegment(audio, index: 0, model: model, beamSize: beamSize, crossKVQuantizeBits: qkvBits)
                 inferSecs += secs
                 if !text.isEmpty { texts.append(text); appendTranscript(text) }
                 segmentCount = 1
@@ -445,12 +447,15 @@ final class Transcriber: ObservableObject {
                                 outputs = await Task.detached {
                                     fireRed.generateBatch(
                                         audio: group.map(\.element.0), beamSize: beamSize,
-                                        useCompiledStep: useCompiledStep)
+                                        useCompiledStep: useCompiledStep,
+                                        crossKVQuantizeBits: qkvBits)
                                 }.value
                                 batchTiming = fireRed.lastBatchTiming
                             } else {
                                 let single = await Task.detached {
-                                    fireRed.generate(audio: group.first!.element.0, beamSize: beamSize)
+                                    fireRed.generate(
+                                        audio: group.first!.element.0, beamSize: beamSize,
+                                        crossKVQuantizeBits: qkvBits)
                                 }.value
                                 outputs = [single]
                             }
@@ -495,7 +500,8 @@ final class Transcriber: ObservableObject {
                                 segmentCount + 1, formatHMS(segSecs), formatHMS(totalSecs)
                             ))
                             let (text, secs) = await decodeSegment(
-                                chunk, index: segmentCount, model: model, beamSize: beamSize
+                                chunk, index: segmentCount, model: model, beamSize: beamSize,
+                                crossKVQuantizeBits: qkvBits
                             )
                             inferSecs += secs
                             if !text.isEmpty { texts.append(text); appendTranscript(text) }
@@ -553,7 +559,8 @@ final class Transcriber: ObservableObject {
 
     /// Decode one VAD segment off the main actor. Returns (trimmed text, seconds).
     private func decodeSegment(
-        _ chunk: MLXArray, index: Int, model: any STTGenerationModel, beamSize: Int
+        _ chunk: MLXArray, index: Int, model: any STTGenerationModel, beamSize: Int,
+        crossKVQuantizeBits: Int? = nil
     ) async -> (String, Double) {
         log.log("segment \(index): \(chunk.shape[0]) samples, decode start")
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -562,7 +569,7 @@ final class Transcriber: ObservableObject {
             let start = CFAbsoluteTimeGetCurrent()
             let out: STTOutput
             if let fr = model as? FireRedASR2Model {
-                out = fr.generate(audio: chunk, beamSize: beamSize)
+                out = fr.generate(audio: chunk, beamSize: beamSize, crossKVQuantizeBits: crossKVQuantizeBits)
             } else {
                 out = model.generate(audio: chunk, generationParameters: STTGenerateParameters())
             }

@@ -12,6 +12,11 @@ struct ContentView: View {
     // 真机/Mac 双端实测 compiled step 均为净损(where-scatter 全量复制
     // KV 的流量 > 省下的派发开销),默认关;MLX 支持图内原地 scatter 后复测
     @State private var useCompiledStep = false
+    // cross-KV int8:decode 每步 cross-attn KV 读流量减半(带宽瓶颈项)。
+    // 3h48 全量 A/B(Mac+真机):与 dense 相似度 0.9997+,无语义损失;
+    // Mac 批量 RTF -16.4%,真机 dec -7.4%(热降频下限)。默认开;打开后
+    // compiled step 自动失效(库内不支持组合)
+    @State private var useQuantizedCrossKV = true
     @State private var audioURL: URL?
     @State private var showImporter = false
     @State private var showPermissionAlert = false
@@ -35,6 +40,8 @@ struct ContentView: View {
                     Stepper("批量大小: \(batchSize)", value: $batchSize, in: 1 ... 16)
                     // 整步 decode 编译成一张图,省逐 kernel 派发;失败自动回退
                     Toggle("编译步进 (compiled step)", isOn: $useCompiledStep)
+                    // cross-attn KV 量化 int8,省每步读带宽;有损,验证中
+                    Toggle("cross-KV int8", isOn: $useQuantizedCrossKV)
                 }
 
                 if selectedModel == .whisper {
@@ -235,7 +242,7 @@ struct ContentView: View {
         Task {
             await transcriber.transcribe(
                 url: audioURL, kind: selectedModel, beamSize: beamSize, batchSize: batchSize,
-                useCompiledStep: useCompiledStep)
+                useCompiledStep: useCompiledStep, useQuantizedCrossKV: useQuantizedCrossKV)
         }
     }
 
@@ -267,7 +274,7 @@ struct ContentView: View {
         let stamp = formatter.string(from: Date())
         var content = transcriber.result
         if !transcriber.stats.isEmpty {
-            content += "\n\n---\n\(selectedModel.title) | beam \(selectedModel == .fireRed ? beamSize : 0) | batch \(selectedModel == .fireRed ? batchSize : 1) | \(transcriber.stats)\n"
+            content += "\n\n---\n\(selectedModel.title) | beam \(selectedModel == .fireRed ? beamSize : 0) | batch \(selectedModel == .fireRed ? batchSize : 1) | qkv8 \(useQuantizedCrossKV) | \(transcriber.stats)\n"
         }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("transcript_\(stamp).txt")
