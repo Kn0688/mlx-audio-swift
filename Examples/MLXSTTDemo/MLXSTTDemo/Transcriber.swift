@@ -432,17 +432,7 @@ final class Transcriber: ObservableObject {
                         while groupStart < indexed.count {
                             let groupEnd = min(groupStart + batchSize, indexed.count)
                             let group = indexed[groupStart..<groupEnd]
-                            // Memory guard: fall back to serial if the
-                            // footprint is already high. Threshold ~2.1GB:
-                            // a run died silently (jetsam, no .ips) at
-                            // phys 2.03GB + in-batch transient, while
-                            // 1.97GB peaks have survived.
                             let physNow = Self.physFootprintMB()
-                            var effectiveBatch = group.count
-                            if physNow > 2100, group.count > 1 {
-                                effectiveBatch = 1
-                                log.log("mem guard: phys \(physNow)MB > 2100MB, batch->serial")
-                            }
                             log.log(String(
                                 format: "batch start: %d segs (max %.1fs), phys=%dMB",
                                 group.count,
@@ -451,7 +441,7 @@ final class Transcriber: ObservableObject {
                             let tBatch = CFAbsoluteTimeGetCurrent()
                             let outputs: [STTOutput]
                             var batchTiming: FireRedASR2BatchTiming?
-                            if effectiveBatch > 1 {
+                            if group.count > 1 {
                                 outputs = await Task.detached {
                                     fireRed.generateBatch(
                                         audio: group.map(\.element.0), beamSize: beamSize,
