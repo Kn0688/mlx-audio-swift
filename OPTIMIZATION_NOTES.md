@@ -1777,6 +1777,49 @@ beam1 同步验证 0.0375。文本:4 段中 3 段有个别字差异(SDPA 浮点�
 真机预期:encoder 约占批量管线 30%,融合主要省带宽与中间体,真机
 encoder 侧收益待真机验证;串行 beamFold 只在护栏降级/短音频场景生效。
 
+### 3. cross-KV int8 量化(opt-in,有损,A/B 中)
+
+decode 是带宽瓶颈,每步流量 = 权重 ~210MB + cross-KV(batch4 下
+~164MB,fp16)。cross-KV 是权重之外最大的每步读项,量化为 int8:
+
+- K 保持自然布局 `[B,H,T,dK]`,沿 dK 打包(per-token 尺度的 group);
+  V 转置为 `[B,H,dK,T]` 后沿 T 打包——这样两个 attention matmul 都
+  能用 `quantizedMM(..., transpose: true)`,反量化在 GEMM kernel 内
+  完成,读的是 int8 而不是 fp16。
+- T 补齐到 groupSize(64)的倍数,补零行由 cross mask 遮盖(串行路径
+  在量化开启时也会建 mask,否则补零位置会分到注意力权重)。
+- 代价:SDPA 融合换回 2 个 qmm + 显式 softmax(softmax 走 fp32,
+  probs 回 fp16 再乘 V),每层每步多 ~3 个 kernel 的派发。
+- 开关:`generate/generateBatch/beamSearch(Batch)` 的
+  `crossKVQuantizeBits`(默认 nil = 关);与 compiled step 互斥(compiled
+  图没有量化 KV 输入,量化开启时自动走 buffer 路径)。bench/longform
+  工具加 `--qkv8`,demo 有开关。
+
+Mac 结果(4×30s,beam3):串行 RTF 0.0605 → **0.0404(-33%)**;
+批量(2min/10 段)RTF 持平(0.0441 vs 0.0444——Mac 是派发瓶颈,
+省带宽不体现)。**文本:串行 4/4 段、批量 10/10 段逐字一致。**
+
+3h48 全量 A/B(结论:无损,已转默认):
+
+- Mac 批量(beam3/batch4):RTF 0.0475 → **0.0397(-16.4%)**;
+  文本 67325 vs 67330 字,相似度 **0.9997**(差 ~200 字,全是笑声
+  重复数/音译词的近平分翻转)。qkv8 代码对 dense 路径零影响(开关
+  关闭时逐字一致 = 1.0000)。
+- 真机(iPhone,beam3/batch4):dec 1263.1s → 1170.2s(**-7.4%**),
+  且是全程 thermal=serious 热降频下的下限;RTF 0.132 → 0.127。
+  文本与 dense 相似度 0.9997。
+- 注意:不同代码版本/机器间的文本差异(0.96~0.99)远大于量化
+  本身的扰动(0.9997)——int8 翻转率 ~0.03%,低于模型自身数值
+  噪声,统计上不可分辨。
+- 排查插曲:曾发现新代码输出比旧构建少 ~5% 字符,定位为 encoder
+  SDPA 融合的浮点重排在笑声/重复语气词区域翻转了近平分 beam
+  ("哈哈哈"串长度、填充词),非内容丢失,也非量化引入。
+- 与 compiled step 互斥( compiled 图无量化 KV 输入);compiled
+  step 真机实测 RTF 0.144(dense),双端净负,维持默认关。
+
+部署:库内保持 opt-in(`crossKVQuantizeBits`,上游友好),demo
+默认开启。
+
 ## 二十一、可上游化的 PR 清单(按优先级,2026-08-26)
 
 从本 fork 已落地的改动里筛出对上游(Blaizzy/mlx-audio-swift)有价值、
