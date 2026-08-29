@@ -33,6 +33,7 @@ var beamSize = 3
 var maxChunkS: Float = 20
 var batchSize = 1
 var useCompiledStep = false
+var qkv8 = false
 var i = 4
 while i < args.count {
     if args[i] == "--beam", i + 1 < args.count, let n = Int(args[i + 1]) {
@@ -43,6 +44,9 @@ while i < args.count {
         i += 2
     } else if args[i] == "--compiled" {
         useCompiledStep = true
+        i += 1
+    } else if args[i] == "--qkv8" {
+        qkv8 = true
         i += 1
     } else if args[i] == "--max-chunk", i + 1 < args.count, let s = Float(args[i + 1]) {
         maxChunkS = s
@@ -55,14 +59,14 @@ while i < args.count {
 do {
     try await run(modelArg: modelArg, wavPath: wavPath, outPrefix: outPrefix,
                   beamSize: beamSize, maxChunkS: maxChunkS, batchSize: batchSize,
-                  useCompiledStep: useCompiledStep)
+                  useCompiledStep: useCompiledStep, qkv8: qkv8)
 } catch {
     err("FATAL: \(error)")
     exit(1)
 }
 
 func run(modelArg: String, wavPath: String, outPrefix: String,
-         beamSize: Int, maxChunkS: Float, batchSize: Int, useCompiledStep: Bool) async throws {
+         beamSize: Int, maxChunkS: Float, batchSize: Int, useCompiledStep: Bool, qkv8: Bool) async throws {
     let fm = FileManager.default
 
     var isDir: ObjCBool = false
@@ -141,7 +145,8 @@ func run(modelArg: String, wavPath: String, outPrefix: String,
             let start = CFAbsoluteTimeGetCurrent()
             let outs = frModel.generateBatch(
                 audio: group.map(\.element.0), beamSize: beamSize,
-                useCompiledStep: useCompiledStep)
+                useCompiledStep: useCompiledStep,
+                crossKVQuantizeBits: qkv8 ? 8 : nil)
             totalInfer += CFAbsoluteTimeGetCurrent() - start
             for (entry, out) in zip(group, outs) { outputsByIndex[entry.offset] = out }
             groupStart = groupEnd
@@ -164,7 +169,9 @@ func run(modelArg: String, wavPath: String, outPrefix: String,
             let start = CFAbsoluteTimeGetCurrent()
             let output: STTOutput
             if let frModel = model as? FireRedASR2Model {
-                output = frModel.generate(audio: chunk, beamSize: beamSize)
+                output = frModel.generate(
+                    audio: chunk, beamSize: beamSize,
+                    crossKVQuantizeBits: qkv8 ? 8 : nil)
             } else {
                 output = model.generate(audio: chunk, generationParameters: genParams)
             }

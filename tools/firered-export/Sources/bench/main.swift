@@ -17,7 +17,7 @@ func err(_ s: String) {
 
 let args = CommandLine.arguments
 guard args.count >= 3 else {
-    err("usage: bench <model_dir_or_repo> <wav_dir> [out.jsonl] [--beam N] [--warmup]")
+    err("usage: bench <model_dir_or_repo> <wav_dir> [out.jsonl] [--beam N] [--warmup] [--qkv8]")
     exit(1)
 }
 let modelArg = args[1]
@@ -25,6 +25,7 @@ let wavDir = args[2]
 var outPath: String? = nil
 var beamSize = 3
 var warmup = false
+var qkv8 = false
 var i = 3
 while i < args.count {
     if args[i] == "--beam", i + 1 < args.count, let n = Int(args[i + 1]) {
@@ -33,6 +34,9 @@ while i < args.count {
     } else if args[i] == "--warmup" {
         warmup = true
         i += 1
+    } else if args[i] == "--qkv8" {
+        qkv8 = true
+        i += 1
     } else {
         outPath = args[i]
         i += 1
@@ -40,13 +44,13 @@ while i < args.count {
 }
 
 do {
-    try await run(modelArg: modelArg, wavDir: wavDir, outPath: outPath, beamSize: beamSize, warmup: warmup)
+    try await run(modelArg: modelArg, wavDir: wavDir, outPath: outPath, beamSize: beamSize, warmup: warmup, qkv8: qkv8)
 } catch {
     err("FATAL: \(error)")
     exit(1)
 }
 
-func run(modelArg: String, wavDir: String, outPath: String?, beamSize: Int, warmup: Bool) async throws {
+func run(modelArg: String, wavDir: String, outPath: String?, beamSize: Int, warmup: Bool, qkv8: Bool) async throws {
     let fm = FileManager.default
     let wavs = try fm.contentsOfDirectory(atPath: wavDir)
         .filter { $0.hasSuffix(".wav") }
@@ -67,7 +71,7 @@ func run(modelArg: String, wavDir: String, outPath: String?, beamSize: Int, warm
 
     if warmup, let frModel = model as? FireRedASR2Model {
         let tw = CFAbsoluteTimeGetCurrent()
-        frModel.warmUp(beamSize: beamSize)
+        frModel.warmUp(beamSize: beamSize, crossKVQuantizeBits: qkv8 ? 8 : nil)
         err(String(format: "warmup done in %.1f s", CFAbsoluteTimeGetCurrent() - tw))
     }
 
@@ -88,8 +92,10 @@ func run(modelArg: String, wavDir: String, outPath: String?, beamSize: Int, warm
         let audioSecs = Double(audio.shape[0]) / Double(sr)
         let start = CFAbsoluteTimeGetCurrent()
         let output: STTOutput
-        if beamSize != 3, let frModel = model as? FireRedASR2Model {
-            output = frModel.generate(audio: audio, beamSize: beamSize)
+        if let frModel = model as? FireRedASR2Model, beamSize != 3 || qkv8 {
+            output = frModel.generate(
+                audio: audio, beamSize: beamSize,
+                crossKVQuantizeBits: qkv8 ? 8 : nil)
         } else {
             output = model.generate(audio: audio, generationParameters: params)
         }
