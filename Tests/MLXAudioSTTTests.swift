@@ -4296,7 +4296,8 @@ struct FireRedASR2Tests {
                 stepToken, crossKV: crossKV, cache: concatCache, offset: offset)
             concatCache = newConcatCache
             let bufferLogits = model.decoder.decodeOneStepBuffered(
-                stepToken, crossKV: crossKV, cache: &bufferCache, offset: offset)
+                stepToken, crossKV: crossKV.map { .dense(keys: $0.keys, values: $0.values) },
+                cache: &bufferCache, offset: offset)
 
             let maxDiff = MLX.max(MLX.abs(concatLogits - bufferLogits)).item(Float.self)
             #expect(maxDiff < 1e-5, "step \(offset): logits diff \(maxDiff)")
@@ -4314,6 +4315,50 @@ struct FireRedASR2Tests {
             )).item(Float.self)
             #expect(keysDiff < 1e-5)
             #expect(valuesDiff < 1e-5)
+        }
+    }
+
+    @Test func quantizedCrossKVMatchesDense() {
+        MLXRandom.seed(42)
+        // dK = dModel / nHead must be a multiple of the quantization group
+        // size (64), so this fixture uses a single 64-dim head.
+        let config = FireRedASR2Config(
+            odim: 32,
+            dModel: 64,
+            encoder: FireRedASR2EncoderConfig(
+                nLayers: 1, nHead: 1, dModel: 64, kernelSize: 15, peMaxlen: 128),
+            decoder: FireRedASR2DecoderConfig(
+                nLayers: 2, nHead: 1, dModel: 64, peMaxlen: 128)
+        )
+        let model = FireRedASR2Model(config)
+        eval(model)
+
+        let encoderOutput = MLXRandom.normal([1, 12, 64])
+        let dense = model.decoder.crossAttnKVStorage(encoderOutput: encoderOutput)
+        let quantized = model.decoder.crossAttnKVStorage(encoderOutput: encoderOutput, quantizedBits: 8)
+
+        // Quantized K/V pad T=12 up to the group size (64); the padded rows
+        // must be masked out of cross-attention.
+        let t = encoderOutput.shape[1]
+        let tPadded = 64
+        let valid = MLXArray((0..<tPadded).map { Int32($0) }) .< Int32(t)
+        let zero = MLXArray.zeros([tPadded], dtype: .float16)
+        let negInf = MLXArray.full([tPadded], values: MLXArray(Float16(-3e4)), dtype: .float16)
+        let mask = MLX.where(valid, zero, negInf).reshaped([1, 1, 1, tPadded])
+
+        // Dense vs int8 cross-KV logits must agree within int8 noise.
+        let tokenSequence: [Int32] = [Int32(config.sosID), 5, 7, 11, 3]
+        var denseCache = model.decoder.makeKVBufferCache(batch: 1, capacity: 8)
+        var quantCache = model.decoder.makeKVBufferCache(batch: 1, capacity: 8)
+        for (offset, token) in tokenSequence.enumerated() {
+            let stepToken = MLXArray([token]).reshaped([1, 1])
+            let denseLogits = model.decoder.decodeOneStepBuffered(
+                stepToken, crossKV: dense, cache: &denseCache, offset: offset)
+            let quantLogits = model.decoder.decodeOneStepBuffered(
+                stepToken, crossKV: quantized, cache: &quantCache, offset: offset,
+                crossMask: mask)
+            let maxDiff = MLX.max(MLX.abs(denseLogits - quantLogits)).item(Float.self)
+            #expect(maxDiff < 0.1, "step \(offset): logits diff \(maxDiff)")
         }
     }
 
@@ -4353,7 +4398,8 @@ struct FireRedASR2Tests {
         for (offset, token) in tokenSequence.enumerated() {
             let stepToken = MLXArray([token]).reshaped([1, 1])
             let bufferLogits = model.decoder.decodeOneStepBuffered(
-                stepToken, crossKV: crossKV, cache: &bufferCache, offset: offset)
+                stepToken, crossKV: crossKV.map { .dense(keys: $0.keys, values: $0.values) },
+                cache: &bufferCache, offset: offset)
             let compiledLogits = model.decoder.decodeOneStepCompiled(
                 stepToken,
                 crossKV: crossKV,

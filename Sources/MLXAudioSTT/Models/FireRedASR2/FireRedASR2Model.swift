@@ -352,6 +352,25 @@ private func asFP16IfNeeded(_ x: MLXArray) -> MLXArray {
     x.dtype == .float16 ? x : x.asType(.float16)
 }
 
+/// Cross-attention K/V storage for a decode run. `dense` is the fp16
+/// form ([B, nHead, T, dK]); `quantized` packs both tensors with
+/// `MLX.quantized`:
+/// - K keeps its natural `[B, nHead, T, dK]` layout, packed along dK
+///   (per-token scales), used via `quantizedMM(q, kW, transpose: true)`
+/// - V is stored transposed `[B, nHead, dK, T]`, packed along T
+///   (per-token-group scales), used via `quantizedMM(probs, vW,
+///   transpose: true)` = `probs @ V`
+///
+/// T is padded up to a multiple of the group size (zero rows); callers
+/// must mask t >= T with the additive cross mask.
+enum FireRedASR2CrossKVStorage {
+    case dense(keys: MLXArray, values: MLXArray)
+    case quantized(
+        kW: MLXArray, kScales: MLXArray, kBiases: MLXArray?,
+        vW: MLXArray, vScales: MLXArray, vBiases: MLXArray?,
+        bits: Int, groupSize: Int)
+}
+
 final class FireRedASR2DecoderMultiHeadAttention: Module {
     let nHead: Int
     let dK: Int
@@ -452,6 +471,65 @@ final class FireRedASR2DecoderMultiHeadAttention: Module {
         }
         var output = attended
         output = output.transposed(0, 2, 1, 3).reshaped([batch, qProj.shape[2], nHead * dK])
+        return fc(output)
+    }
+
+    /// Quantized-KV variant of ``attend(queries:keys:values:mask:additiveMask:beamFold:)``.
+    /// Same math, but the two attention matmuls run as `quantizedMM` against
+    /// int8-packed K/V, halving the per-step cross-KV read traffic (the
+    /// decode loop is bandwidth-bound). Trades SDPA's fused softmax for two
+    /// quantized GEMMs + an explicit softmax; the softmax runs in fp32 and
+    /// the probs are cast back so the V matmul stays fp16. Beam folding is
+    /// identical to the dense path.
+    func attendQuantized(
+        queries qProj: MLXArray,
+        kW: MLXArray, kScales: MLXArray, kBiases: MLXArray?,
+        vW: MLXArray, vScales: MLXArray, vBiases: MLXArray?,
+        bits: Int, groupSize: Int,
+        additiveMask: MLXArray? = nil,
+        beamFold: Int = 1
+    ) -> MLXArray {
+        let batch = qProj.shape[0]
+        let tq = qProj.shape[2]
+
+        var q = qProj
+        var segCount = batch
+        if beamFold > 1 {
+            segCount = batch / beamFold
+            // [S*B, H, Tq, dK] -> [S, H, B*Tq, dK]: beams become extra query
+            // positions (see attend's beamFold comment).
+            q = q
+                .reshaped([segCount, beamFold, nHead, tq, dK])
+                .transposed(0, 2, 1, 3, 4)
+                .reshaped([segCount, nHead, beamFold * tq, dK])
+        }
+
+        // scores = q @ K^T * scale (+ additive mask); K is [S, H, T, dK]
+        // packed along dK, so transpose: true gives [S, H, B*Tq, T].
+        var scores = quantizedMM(
+            q, kW, scales: kScales, biases: kBiases,
+            transpose: true, groupSize: groupSize, bits: bits)
+        scores = scores * MLXArray(scale)
+        if let additiveMask {
+            scores = scores + additiveMask
+        }
+        // fp32 softmax for the same numerical headroom SDPA's internal
+        // accumulation has, then back to fp16 for the V matmul.
+        let probs = softmax(scores.asType(.float32), axis: -1).asType(.float16)
+        // V is stored transposed ([S, H, dK, T], packed along T), so
+        // transpose: true computes probs @ V -> [S, H, B*Tq, dK].
+        var attended = quantizedMM(
+            probs, vW, scales: vScales, biases: vBiases,
+            transpose: true, groupSize: groupSize, bits: bits)
+
+        if beamFold > 1 {
+            attended = attended
+                .reshaped([segCount, nHead, beamFold, tq, dK])
+                .transposed(0, 2, 1, 3, 4)
+                .reshaped(qProj.shape)
+        }
+        var output = attended
+        output = output.transposed(0, 2, 1, 3).reshaped([batch, tq, nHead * dK])
         return fc(output)
     }
 
@@ -658,8 +736,7 @@ final class FireRedASR2DecoderLayer: Module {
     /// full cache copy on every decode step. Same math as the concat path.
     func step(
         _ x: MLXArray,
-        crossKeys: MLXArray,
-        crossValues: MLXArray,
+        crossKV: FireRedASR2CrossKVStorage,
         bufferCache: inout FireRedASR2DecoderKVBufferCache,
         crossMask: MLXArray? = nil,
         crossBeamFold: Int = 1
@@ -695,13 +772,26 @@ final class FireRedASR2DecoderLayer: Module {
             keys: bufferCache.keys[0..., 0..., 0..<end, 0...],
             values: bufferCache.values[0..., 0..., 0..<end, 0...]
         )
-        y = y + crossAttn.attend(
-            queries: crossAttn.projectQueries(crossAttnNorm(y)),
-            keys: crossKeys,
-            values: crossValues,
-            additiveMask: crossMask,
-            beamFold: crossBeamFold
-        )
+        let crossQueries = crossAttn.projectQueries(crossAttnNorm(y))
+        switch crossKV {
+        case .dense(let keys, let values):
+            y = y + crossAttn.attend(
+                queries: crossQueries,
+                keys: keys,
+                values: values,
+                additiveMask: crossMask,
+                beamFold: crossBeamFold
+            )
+        case .quantized(let kW, let kScales, let kBiases, let vW, let vScales, let vBiases, let bits, let groupSize):
+            y = y + crossAttn.attendQuantized(
+                queries: crossQueries,
+                kW: kW, kScales: kScales, kBiases: kBiases,
+                vW: vW, vScales: vScales, vBiases: vBiases,
+                bits: bits, groupSize: groupSize,
+                additiveMask: crossMask,
+                beamFold: crossBeamFold
+            )
+        }
         y = y + mlp(mlpNorm(y))
 
         return y
@@ -795,6 +885,40 @@ final class FireRedASR2TransformerDecoder: Module {
         }
     }
 
+    /// Cross-KV as ``FireRedASR2CrossKVStorage``. With `quantizedBits` set,
+    /// K/V are int-quantized (see the storage enum for layouts); T is padded
+    /// up to a multiple of `groupSize` with zero rows, so the caller's
+    /// additive cross mask must cover the padded length.
+    func crossAttnKVStorage(
+        encoderOutput: MLXArray,
+        quantizedBits: Int? = nil,
+        groupSize: Int = 64
+    ) -> [FireRedASR2CrossKVStorage] {
+        layerStack.map { layer in
+            var keys = layer.crossAttn.projectKeys(encoderOutput)
+            var values = layer.crossAttn.projectValues(encoderOutput)
+            guard let bits = quantizedBits else {
+                return .dense(keys: keys, values: values)
+            }
+            let t = keys.shape[2]
+            let tPadded = ((t + groupSize - 1) / groupSize) * groupSize
+            if tPadded != t {
+                let padShape = [keys.shape[0], keys.shape[1], tPadded - t, keys.shape[3]]
+                let zeros = MLXArray.zeros(padShape, dtype: keys.dtype)
+                keys = MLX.concatenated([keys, zeros], axis: 2)
+                values = MLX.concatenated([values, zeros], axis: 2)
+            }
+            let kQ = quantized(keys, groupSize: groupSize, bits: bits)
+            // V stored transposed ([B, H, dK, T]) so the output matmul can
+            // also run as quantizedMM(..., transpose: true).
+            let vQ = quantized(values.transposed(0, 1, 3, 2), groupSize: groupSize, bits: bits)
+            return .quantized(
+                kW: kQ.wq, kScales: kQ.scales, kBiases: kQ.biases,
+                vW: vQ.wq, vScales: vQ.scales, vBiases: vQ.biases,
+                bits: bits, groupSize: groupSize)
+        }
+    }
+
     /// Incremental decode step: `token` holds only the newest token(s)
     /// ([B, T] with T typically 1) at absolute position `offset`.
     func decodeOneStep(
@@ -854,7 +978,7 @@ final class FireRedASR2TransformerDecoder: Module {
     /// only the projections' outputs are cast.
     func decodeOneStepBuffered(
         _ token: MLXArray,
-        crossKV: [(keys: MLXArray, values: MLXArray)],
+        crossKV: [FireRedASR2CrossKVStorage],
         cache: inout [FireRedASR2DecoderKVBufferCache],
         offset: Int,
         crossMask: MLXArray? = nil,
@@ -870,8 +994,7 @@ final class FireRedASR2TransformerDecoder: Module {
         for (index, layer) in layerStack.enumerated() {
             hiddenStates = layer.step(
                 hiddenStates,
-                crossKeys: crossKV[index].keys,
-                crossValues: crossKV[index].values,
+                crossKV: crossKV[index],
                 bufferCache: &cache[index],
                 crossMask: crossMask,
                 crossBeamFold: crossBeamFold
@@ -1022,7 +1145,12 @@ final class FireRedASR2TransformerDecoder: Module {
         // Compiled decode step: correct but not faster than the buffer path
         // in benchmarks (the where-scatter over the full capacity adds GPU
         // work that offsets the dispatch savings), so it stays opt-in.
-        useCompiledStep: Bool = false
+        // Unsupported in combination with crossKVQuantizeBits.
+        useCompiledStep: Bool = false,
+        // Quantize cross-attention K/V to int8 (packed, dequantized inside
+        // the attention GEMMs). Halves per-step cross-KV read traffic; the
+        // decode loop is bandwidth-bound. Opt-in pending accuracy A/B.
+        crossKVQuantizeBits: Int? = nil
     ) -> ([Int32], [Float]) {
         let beamCount = max(1, beamSize)
         // Cap the default decode length at the expected token count
@@ -1037,7 +1165,19 @@ final class FireRedASR2TransformerDecoder: Module {
         // instead they are folded into the query sequence axis at attention
         // time (crossBeamFold), so each step reads one KV copy instead of
         // beamCount — the same sharing the batched path uses (beamFold).
-        let crossKV = crossAttnKV(encoderOutput: encoderOutput)
+        let crossKV = crossAttnKVStorage(
+            encoderOutput: encoderOutput, quantizedBits: crossKVQuantizeBits)
+        // Quantized K/V pad T up to the group size; the padded rows must be
+        // masked out (the serial path otherwise runs unmasked).
+        let crossMask: MLXArray? = crossKVQuantizeBits.map { _ in
+            let t = encoderOutput.shape[1]
+            let tPadded = ((t + 63) / 64) * 64
+            let valid = MLXArray((0..<tPadded).map { Int32($0) }) .< Int32(t)
+            let zero = MLXArray.zeros([tPadded], dtype: .float16)
+            let negInf = MLXArray.full([tPadded], values: MLXArray(Float16(-3e4)), dtype: .float16)
+            return MLX.where(valid, zero, negInf)
+                .reshaped([1, 1, 1, tPadded])
+        }
 
         var stepToken = MLX.full([beamCount, 1], values: Int32(sosID), type: Int32.self)
         var tokens = stepToken
@@ -1060,8 +1200,14 @@ final class FireRedASR2TransformerDecoder: Module {
         // graph structure, so the same traced graph serves every step. All
         // steps' masks are precomputed once ([capacity, capacity]); the
         // per-step mask is a row view. Falls back to the buffer path if the
-        // compiled call ever fails.
-        let compiledStep = useCompiledStep ? makeCompiledDecodeStep(crossBeamFold: beamCount) : nil
+        // compiled call ever fails. Dense cross-KV only — the compiled graph
+        // has no quantized-KV inputs.
+        let compiledStep = (useCompiledStep && crossKVQuantizeBits == nil)
+            ? makeCompiledDecodeStep(crossBeamFold: beamCount)
+            : nil
+        let crossKVDense = compiledStep != nil
+            ? crossAttnKV(encoderOutput: encoderOutput)
+            : nil
         var compiledStepActive = compiledStep != nil
         var writeMaskAll: MLXArray?
         var attnMaskAll: MLXArray?
@@ -1076,13 +1222,14 @@ final class FireRedASR2TransformerDecoder: Module {
 
         for step in 0..<maxDecode {
             let logits: MLXArray
-            if compiledStepActive, let compiledStep, let writeMaskAll, let attnMaskAll {
+            if compiledStepActive, let compiledStep, let writeMaskAll, let attnMaskAll,
+                let crossKVDense {
                 let peRow = positionalEncoding(length: 1, offset: step)
                 let writeMask = writeMaskAll[step].reshaped([1, 1, capacity, 1])
                 let attnMask = attnMaskAll[step].reshaped([1, 1, capacity])
                 if let compiledLogits = decodeOneStepCompiled(
                     stepToken,
-                    crossKV: crossKV,
+                    crossKV: crossKVDense,
                     cache: &caches,
                     peRow: peRow,
                     writeMask: writeMask,
@@ -1098,6 +1245,7 @@ final class FireRedASR2TransformerDecoder: Module {
                         crossKV: crossKV,
                         cache: &caches,
                         offset: step,
+                        crossMask: crossMask,
                         crossBeamFold: beamCount
                     )
                 }
@@ -1107,6 +1255,7 @@ final class FireRedASR2TransformerDecoder: Module {
                     crossKV: crossKV,
                     cache: &caches,
                     offset: step,
+                    crossMask: crossMask,
                     crossBeamFold: beamCount
                 )
             }
@@ -1290,7 +1439,10 @@ final class FireRedASR2TransformerDecoder: Module {
     ///     instead of ~350 individually dispatched kernels. Opt-in: on Mac
     ///     the where-scatter over the full KV capacity offsets the dispatch
     ///     savings, but the trade-off may differ on device. Falls back to
-    ///     the buffer path if the compiled call ever fails.
+    ///     the buffer path if the compiled call ever fails. Unsupported in
+    ///     combination with crossKVQuantizeBits.
+    ///   - crossKVQuantizeBits: Quantize cross-attention K/V to int8 (see
+    ///     ``beamSearch(encoderOutput:...)``). Opt-in pending accuracy A/B.
     /// - Returns: Per-segment (sequence, confidences), SOS stripped.
     func beamSearchBatch(
         encoderOutput: MLXArray,
@@ -1300,7 +1452,8 @@ final class FireRedASR2TransformerDecoder: Module {
         softmaxSmoothing: Float = 1.25,
         lengthPenalty: Float = 0.6,
         eosPenalty: Float = 1.0,
-        useCompiledStep: Bool = false
+        useCompiledStep: Bool = false,
+        crossKVQuantizeBits: Int? = nil
     ) -> [(sequence: [Int32], confidences: [Float])] {
         let segmentCount = encoderOutput.shape[0]
         let beamCount = max(1, beamSize)
@@ -1323,17 +1476,29 @@ final class FireRedASR2TransformerDecoder: Module {
         // (see attend's beamFold), so all beams of a segment share the same
         // KV instead of tiled copies. Cross-KV memory and per-step read
         // traffic drop by beamCount (batch4/beam3: ~1.0GB -> ~0.33GB).
-        let crossKV = crossAttnKV(encoderOutput: encoderOutput)
+        let crossKV = crossAttnKVStorage(
+            encoderOutput: encoderOutput, quantizedBits: crossKVQuantizeBits)
 
         // Additive cross-attention mask, computed once: [S, 1, 1, Tmax];
         // broadcasts over the folded query (head x beam) dimension. fp16 to
         // match the fp16 cross-KV — SDPA requires the mask dtype to promote
-        // to the attention output type.
+        // to the attention output type. Quantized K/V pad Tmax up to the
+        // group size; pad the mask to match (padded columns masked out).
         let crossMask: MLXArray? = {
-            let zero = MLXArray.zeros(validMask.shape, dtype: .float16)
+            var mask = validMask
+            if crossKVQuantizeBits != nil {
+                let t = validMask.shape[1]
+                let tPadded = ((t + 63) / 64) * 64
+                if tPadded != t {
+                    let pad = MLXArray.zeros(
+                        [validMask.shape[0], tPadded - t], type: Bool.self)
+                    mask = MLX.concatenated([mask, pad], axis: 1)
+                }
+            }
+            let zero = MLXArray.zeros(mask.shape, dtype: .float16)
             let negInf = MLXArray.full(
-                validMask.shape, values: MLXArray(Float16(-3e4)), dtype: .float16)
-            let additive = MLX.where(validMask, zero, negInf)
+                mask.shape, values: MLXArray(Float16(-3e4)), dtype: .float16)
+            let additive = MLX.where(mask, zero, negInf)
                 .expandedDimensions(axis: 1)
                 .expandedDimensions(axis: 1)
             eval(additive)
@@ -1357,8 +1522,11 @@ final class FireRedASR2TransformerDecoder: Module {
         // the graph via crossBeamFold. Falls back to the buffer path if
         // the compiled call ever fails.
         let capacity = maxDecode + 1
-        let compiledStep = useCompiledStep
+        let compiledStep = (useCompiledStep && crossKVQuantizeBits == nil)
             ? makeCompiledDecodeStep(crossMask: crossMask, crossBeamFold: beamCount)
+            : nil
+        let crossKVDense = compiledStep != nil
+            ? crossAttnKV(encoderOutput: encoderOutput)
             : nil
         var compiledStepActive = compiledStep != nil
         var writeMaskAll: MLXArray?
@@ -1381,13 +1549,14 @@ final class FireRedASR2TransformerDecoder: Module {
 
         for step in 0..<maxDecode {
             let logits: MLXArray
-            if compiledStepActive, let compiledStep, let writeMaskAll, let attnMaskAll {
+            if compiledStepActive, let compiledStep, let writeMaskAll, let attnMaskAll,
+                let crossKVDense {
                 let peRow = positionalEncoding(length: 1, offset: step)
                 let writeMask = writeMaskAll[step].reshaped([1, 1, capacity, 1])
                 let attnMask = attnMaskAll[step].reshaped([1, 1, capacity])
                 if let compiledLogits = decodeOneStepCompiled(
                     stepToken,
-                    crossKV: crossKV,
+                    crossKV: crossKVDense,
                     cache: &caches,
                     peRow: peRow,
                     writeMask: writeMask,
@@ -1720,7 +1889,8 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         lengthPenalty: Float = 0.6,
         eosPenalty: Float = 1.0,
         maxLen: Int = 0,
-        language: String? = nil
+        language: String? = nil,
+        crossKVQuantizeBits: Int? = nil
     ) -> STTOutput {
         let startTime = CFAbsoluteTimeGetCurrent()
         let timingEnabled = ProcessInfo.processInfo.environment["FIRERED_TIMING"] == "1"
@@ -1744,7 +1914,8 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             maxLen: maxLen,
             softmaxSmoothing: softmaxSmoothing,
             lengthPenalty: lengthPenalty,
-            eosPenalty: eosPenalty
+            eosPenalty: eosPenalty,
+            crossKVQuantizeBits: crossKVQuantizeBits
         )
         if timingEnabled {
             let decodeTime = CFAbsoluteTimeGetCurrent()
@@ -1805,7 +1976,8 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         eosPenalty: Float = 1.0,
         maxLen: Int = 0,
         language: String? = nil,
-        useCompiledStep: Bool = false
+        useCompiledStep: Bool = false,
+        crossKVQuantizeBits: Int? = nil
     ) -> [STTOutput] {
         let startTime = CFAbsoluteTimeGetCurrent()
         let timingEnabled = ProcessInfo.processInfo.environment["FIRERED_TIMING"] == "1"
@@ -1814,7 +1986,8 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             return [generate(
                 audio: segments[0], beamSize: beamSize,
                 softmaxSmoothing: softmaxSmoothing, lengthPenalty: lengthPenalty,
-                eosPenalty: eosPenalty, maxLen: maxLen, language: language)]
+                eosPenalty: eosPenalty, maxLen: maxLen, language: language,
+                crossKVQuantizeBits: crossKVQuantizeBits)]
         }
 
         // Per-segment encode (unpadded, so no encoder mask needed).
@@ -1860,7 +2033,8 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             softmaxSmoothing: softmaxSmoothing,
             lengthPenalty: lengthPenalty,
             eosPenalty: eosPenalty,
-            useCompiledStep: useCompiledStep
+            useCompiledStep: useCompiledStep,
+            crossKVQuantizeBits: crossKVQuantizeBits
         )
         let decodeSecs = CFAbsoluteTimeGetCurrent() - decodeStart
         lastBatchTiming = FireRedASR2BatchTiming(
@@ -1914,14 +2088,14 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
     /// after loading the model (e.g. at server startup) to move that cost
     /// off the first user request. Pass the same `beamSize` you plan to
     /// transcribe with — greedy (1) and beam (>1) use different kernels.
-    public func warmUp(rounds: Int = 2, beamSize: Int = 3) {
+    public func warmUp(rounds: Int = 2, beamSize: Int = 3, crossKVQuantizeBits: Int? = nil) {
         // 1.5s of low-amplitude noise at 16kHz. Silence decodes to ~0 tokens
         // and leaves the decode-loop kernels half cold; noise drives a
         // realistic number of decode steps, warming the loop properly.
         var dummy = MLXRandom.normal([16000 * 3 / 2]) * MLXArray(Float(0.01))
         eval(dummy)
         for _ in 0..<max(rounds, 1) {
-            _ = generate(audio: dummy, beamSize: beamSize)
+            _ = generate(audio: dummy, beamSize: beamSize, crossKVQuantizeBits: crossKVQuantizeBits)
         }
     }
 
@@ -1931,7 +2105,7 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
     /// (PSO) compilation is expensive (~30 s on Mac for a cold 10-segment
     /// batch). GEMM kernel selection depends on the row count's alignment
     /// class, so pass the same `segmentCount` you plan to batch with.
-    public func warmUpBatch(beamSize: Int = 3, segmentCount: Int = 4, useCompiledStep: Bool = false) {
+    public func warmUpBatch(beamSize: Int = 3, segmentCount: Int = 4, useCompiledStep: Bool = false, crossKVQuantizeBits: Int? = nil) {
         var dummies: [MLXArray] = []
         for index in 0..<max(segmentCount, 2) {
             // Varying lengths exercise both the padding mask and the
@@ -1940,7 +2114,9 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             dummies.append(MLXRandom.normal([samples]) * MLXArray(Float(0.01)))
         }
         eval(dummies)
-        _ = generateBatch(audio: dummies, beamSize: beamSize, useCompiledStep: useCompiledStep)
+        _ = generateBatch(
+            audio: dummies, beamSize: beamSize, useCompiledStep: useCompiledStep,
+            crossKVQuantizeBits: crossKVQuantizeBits)
     }
 
     public func generateStream(
