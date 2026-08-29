@@ -188,32 +188,34 @@ final class FireRedASR2RelPosMultiHeadAttention: Module {
         self._posBiasV.wrappedValue = MLXArray.zeros([nHead, dK], type: Float.self)
     }
 
-    private func relShift(_ x: MLXArray) -> MLXArray {
-        let batch = x.shape[0]
-        let heads = x.shape[1]
-        let t1 = x.shape[2]
-        let t2 = x.shape[3]
-
-        let zeroPad = MLXArray.zeros([batch, heads, t1, 1], type: Float.self)
-        var padded = MLX.concatenated([zeroPad, x], axis: -1)
-        padded = padded.reshaped([batch, heads, t2 + 1, t1])
-
-        var shifted = padded[0..., 0..., 1..<(t2 + 1), 0...]
-        shifted = shifted.reshaped([batch, heads, t1, t2])
-        return shifted[0..., 0..., 0..., 0..<(t2 / 2 + 1)]
+    /// Gather indices implementing `relShift` on the `[B, nHead, T, 2T-1]`
+    /// BD scores without the concat/reshape/slice data movement: the shifted
+    /// band is `BD[i, j] = raw[i, j + T - i]`, a pure row-dependent gather
+    /// whose indices are content-independent and shared by every encoder
+    /// layer at a given T. Shape `[1, 1, T, T]`; `takeAlong` broadcasts it
+    /// over the batch/head axes.
+    static func relShiftIndices(_ t: Int) -> MLXArray {
+        let r = MLXArray((0..<t).map { Int32($0) })
+        // idx[i, j] = j + T - i
+        let idx = r.expandedDimensions(axis: 0)
+            + (MLXArray(Int32(t)) - r).expandedDimensions(axis: 1)
+        return idx.reshaped([1, 1, t, t])
     }
 
+    /// `bdIndices` is the output of ``relShiftIndices(_:)` for the current
+    /// frame count, precomputed once per encoder forward by the caller.
     func callAsFunction(
         _ q: MLXArray,
         k: MLXArray,
         v: MLXArray,
-        posEmb: MLXArray
+        posEmb: MLXArray,
+        bdIndices: MLXArray
     ) -> MLXArray {
         let batch = q.shape[0]
         let time = q.shape[1]
         let residual = q
 
-        var qProj = wQs(layerNormQ(q)).reshaped([batch, time, nHead, dK]).transposed(0, 2, 1, 3)
+        let qProj = wQs(layerNormQ(q)).reshaped([batch, time, nHead, dK]).transposed(0, 2, 1, 3)
         let kProj = wKs(layerNormK(k)).reshaped([batch, k.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
         let vProj = wVs(layerNormV(v)).reshaped([batch, v.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
         let pProj = linearPos(posEmb).reshaped([posEmb.shape[0], posEmb.shape[1], nHead, dK]).transposed(0, 2, 1, 3)
@@ -221,17 +223,28 @@ final class FireRedASR2RelPosMultiHeadAttention: Module {
         // Add the per-head positional biases directly in [B, nHead, T, dK]
         // layout instead of transposing back and forth.
         let qWithBiasU = qProj + posBiasU.reshaped([1, nHead, 1, dK])
-        let qWithBiasV = qProj + posBiasV.reshaped([1, nHead, 1, dK])
+        // Fold the softmax scale into the position-bias branch: SDPA applies
+        // `scale` to the content term (q·k) itself, so the additive mask
+        // must carry BD * scale.
+        let qWithBiasV = (qProj + posBiasV.reshaped([1, nHead, 1, dK])) * MLXArray(scale)
 
-        let matrixAC = qWithBiasU.matmul(kProj.transposed(0, 1, 3, 2))
-        var matrixBD = qWithBiasV.matmul(pProj.transposed(0, 1, 3, 2))
-        matrixBD = relShift(matrixBD)
+        // BD scores [B, nHead, T, 2T-1], then gather the relShifted band to
+        // [B, nHead, T, T] and feed it to SDPA as the additive mask — fusing
+        // the softmax and the ·V matmul into one kernel.
+        let bdRaw = qWithBiasV.matmul(pProj.transposed(0, 1, 3, 2))
+        let additiveMask = takeAlong(bdRaw, bdIndices, axis: -1)
 
-        let attention = softmax((matrixAC + matrixBD) * scale, axis: -1)
-        var output = attention.matmul(vProj)
+        let attended = MLXFast.scaledDotProductAttention(
+            queries: qWithBiasU,
+            keys: kProj,
+            values: vProj,
+            scale: scale,
+            mask: additiveMask
+        )
+        var output = attended
         output = output.transposed(0, 2, 1, 3).reshaped([batch, time, nHead * dK])
-        qProj = fc(output)
-        return qProj + residual
+        output = fc(output)
+        return output + residual
     }
 }
 
@@ -250,9 +263,9 @@ final class FireRedASR2ConformerBlock: Module {
         self._layerNorm.wrappedValue = LayerNorm(dimensions: dModel)
     }
 
-    func callAsFunction(_ x: MLXArray, posEmb: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, posEmb: MLXArray, bdIndices: MLXArray) -> MLXArray {
         var y = MLXArray(Float(0.5)) * x + MLXArray(Float(0.5)) * ffn1(x)
-        y = mhsa(y, k: y, v: y, posEmb: posEmb)
+        y = mhsa(y, k: y, v: y, posEmb: posEmb, bdIndices: bdIndices)
         y = conv(y)
         y = MLXArray(Float(0.5)) * y + MLXArray(Float(0.5)) * ffn2(y)
         return layerNorm(y)
@@ -292,8 +305,11 @@ final class FireRedASR2Encoder: Module {
         var y = MLX.concatenated([x, padRight], axis: 1)
         y = inputPreprocessor(y)
         let posEmb = positionalEncoding(y)
+        // Content-independent relShift gather indices, built once per forward
+        // and shared by all layers (see FireRedASR2RelPosMultiHeadAttention).
+        let bdIndices = FireRedASR2RelPosMultiHeadAttention.relShiftIndices(y.shape[1])
         for layer in layerStack {
-            y = layer(y, posEmb: posEmb)
+            y = layer(y, posEmb: posEmb, bdIndices: bdIndices)
         }
         return y
     }
@@ -1017,17 +1033,11 @@ final class FireRedASR2TransformerDecoder: Module {
             ? maxLen
             : min(encoderOutput.shape[1], encoderOutput.shape[1] * 4 / 100 * 8 + 8)
         // All beams share the same encoder output: project cross-attention
-        // K/V once at batch 1 and tile afterwards, instead of projecting a
-        // tiled encoder output (beamCount x redundant projection work).
-        var crossKV = crossAttnKV(encoderOutput: encoderOutput)
-        if beamCount > 1 {
-            crossKV = crossKV.map {
-                (
-                    keys: MLX.repeated($0.keys, count: beamCount, axis: 0),
-                    values: MLX.repeated($0.values, count: beamCount, axis: 0)
-                )
-            }
-        }
+        // K/V once at batch 1. Beams are *not* tiled into the KV batch axis;
+        // instead they are folded into the query sequence axis at attention
+        // time (crossBeamFold), so each step reads one KV copy instead of
+        // beamCount — the same sharing the batched path uses (beamFold).
+        let crossKV = crossAttnKV(encoderOutput: encoderOutput)
 
         var stepToken = MLX.full([beamCount, 1], values: Int32(sosID), type: Int32.self)
         var tokens = stepToken
@@ -1051,7 +1061,7 @@ final class FireRedASR2TransformerDecoder: Module {
         // steps' masks are precomputed once ([capacity, capacity]); the
         // per-step mask is a row view. Falls back to the buffer path if the
         // compiled call ever fails.
-        let compiledStep = useCompiledStep ? makeCompiledDecodeStep() : nil
+        let compiledStep = useCompiledStep ? makeCompiledDecodeStep(crossBeamFold: beamCount) : nil
         var compiledStepActive = compiledStep != nil
         var writeMaskAll: MLXArray?
         var attnMaskAll: MLXArray?
@@ -1087,7 +1097,8 @@ final class FireRedASR2TransformerDecoder: Module {
                         stepToken,
                         crossKV: crossKV,
                         cache: &caches,
-                        offset: step
+                        offset: step,
+                        crossBeamFold: beamCount
                     )
                 }
             } else {
@@ -1095,7 +1106,8 @@ final class FireRedASR2TransformerDecoder: Module {
                     stepToken,
                     crossKV: crossKV,
                     cache: &caches,
-                    offset: step
+                    offset: step,
+                    crossBeamFold: beamCount
                 )
             }
 
