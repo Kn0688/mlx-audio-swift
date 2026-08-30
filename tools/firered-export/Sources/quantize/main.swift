@@ -64,7 +64,16 @@ do {
             return nil
         }
         if path.hasPrefix("decoder") {
-            decoderQuantizedPaths.append(path)
+            // The fused self_attn.w_qkv is recorded under its w_qs
+            // constituent's path: the loader resolves a w_qkv module's
+            // quantization through the w_qs entry (the format existing
+            // quantized checkpoints use), so write that key here.
+            if path.hasSuffix("self_attn.w_qkv") {
+                decoderQuantizedPaths.append(
+                    path.replacingOccurrences(of: "w_qkv", with: "w_qs"))
+            } else {
+                decoderQuantizedPaths.append(path)
+            }
             return (groupSize: group, bits: decoderBits, mode: .affine)
         }
         return (groupSize: group, bits: encoderBits, mode: .affine)
