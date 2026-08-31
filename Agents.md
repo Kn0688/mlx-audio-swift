@@ -169,6 +169,12 @@ toolchain does not compile Metal shaders — prefer xcodebuild.
 
 ## Contribution and security
 
+- **Remote layout (this fork)**: `origin` (public fork, `Kn0688/mlx-audio-swift`)
+  is only for PR branches targeting upstream — never push day-to-day work
+  there. `inner` (private, `Kn0688/inner-mlx-audio-swift`) holds the ongoing
+  optimization work on `mobile` (local `mobile` tracks `inner/mobile`).
+  PR branches are crafted from `upstream/main` (Blaizzy/mlx-audio-swift),
+  one atomic commit each, and pushed to `origin` only when ready to open a PR.
 - `CONTRIBUTING.md`: keep PRs focused/atomic, include tests and doc updates
   when behavior changes, run local build+test before opening a PR, and do not
   commit planning docs, scratch scripts, local model weights, or personal
