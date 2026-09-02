@@ -9,19 +9,19 @@ import UIKit
 
 /// The ASR models under test, downloaded from HuggingFace on first use.
 enum DemoModel: String, CaseIterable, Identifiable {
+    case qwen3
     case fireRed
     case parakeet
     case senseVoice
-    case whisper
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .qwen3: "Qwen3-ASR 多语种"
         case .fireRed: "FireRedASR2 中文"
         case .parakeet: "Parakeet English"
         case .senseVoice: "SenseVoice 多语种"
-        case .whisper: "Whisper medium 多语种"
         }
     }
 
@@ -35,10 +35,12 @@ enum DemoModel: String, CaseIterable, Identifiable {
         // fp16 has no fp16-ALU dividend on this GPU class (same as desktop
         // M3 Pro) and was strictly dominated, so only int8 is kept.
         case .senseVoice: "Kn90688/mlx-sensevoice-int8"
-        // encoder int8 + decoder int4 g64, converted with
-        // tools/whisper-export. Known caveat: the int4 decoder can
-        // hallucinate on noisy/non-speech segments (OPTIMIZATION_NOTES §19).
-        case .whisper: "Kn90688/mlx-whisper-medium-8e4d"
+        // 8bit from mlx-community. Mac VAD-segmented A/B (4h zh + 3h40 en):
+        // matches FireRedASR2's best config on speed at ~1 GB lower peak,
+        // and ships punctuation/ITN inline — no separate punct model needed.
+        // FLEURS 8-language A/B vs Whisper medium: better CER/WER on zh/yue/de,
+        // tied fr, slightly behind ja/ko/es/ru, ~30% faster on every language.
+        case .qwen3: "mlx-community/Qwen3-ASR-0.6B-8bit"
         }
     }
 
@@ -47,9 +49,8 @@ enum DemoModel: String, CaseIterable, Identifiable {
         switch self {
         case .fireRed: ""
         case .parakeet, .senseVoice: " "
-        // Whisper's English tokens carry their own leading spaces; Chinese
-        // needs none — join directly.
-        case .whisper: ""
+        // Qwen3 段间拼接走 smartJoin(中英混排,按边界字符决定是否补空格)。
+        case .qwen3: ""
         }
     }
 
@@ -60,8 +61,17 @@ enum DemoModel: String, CaseIterable, Identifiable {
         case .fireRed: 1_150_000_000 // ~1.1 GB bf16 safetensors
         case .parakeet: 650_000_000 // ~600 MB 8bit
         case .senseVoice: 280_000_000 // ~268 MB int8 g64
-        case .whisper: 650_000_000 // ~622 MB 8e4d
+        case .qwen3: 700_000_000 // ~660 MB 8bit
         }
+    }
+
+    /// 段间智能拼接:仅当上一段结尾和下一段开头都是 ASCII 字母/数字时
+    /// 补一个空格(英文分词需要),中文及中英边界直接相接。
+    static func smartJoin(_ prev: String, _ next: String) -> String {
+        guard let last = prev.last, let first = next.first else { return prev + next }
+        let needSpace = last.isASCII && (last.isLetter || last.isNumber)
+            && first.isASCII && (first.isLetter || first.isNumber)
+        return prev + (needSpace ? " " : "") + next
     }
 }
 
@@ -178,7 +188,10 @@ final class Transcriber: ObservableObject {
             // SenseVoice also needs am.mvn (CMVN) + the SentencePiece *.model
             // tokenizer; fetch them in the same pass so fromPretrained's
             // pattern check sees a complete snapshot.
-            additionalMatchingPatterns: kind == .senseVoice ? ["*.mvn", "*.model", "tokenizer*"] : []
+            // Qwen3-ASR needs the HF tokenizer files (vocab/merges/config).
+            additionalMatchingPatterns: kind == .senseVoice
+                ? ["*.mvn", "*.model", "tokenizer*"]
+                : kind == .qwen3 ? ["tokenizer*", "vocab.json", "merges.txt"] : []
         )
         progress = 1
         log.log("model files ready: \(repo)")
@@ -192,7 +205,7 @@ final class Transcriber: ObservableObject {
                 return Box(try await STT.loadModel(modelRepo: repo))
             case .senseVoice:
                 return Box(try await SenseVoiceModel.fromPretrained(repo))
-            case .whisper:
+            case .qwen3:
                 return Box(try await STT.loadModel(modelRepo: repo))
             }
         }.value
@@ -214,10 +227,6 @@ final class Transcriber: ObservableObject {
                 }.value
             }
             log.log("warmup done")
-        }
-        if let whisper = loaded as? WhisperModel {
-            whisper.useCompiledDecodeStep = useCompiledStep
-            log.log("whisper useCompiledDecodeStep=\(useCompiledStep)")
         }
 
         model = loaded
@@ -351,9 +360,16 @@ final class Transcriber: ObservableObject {
             defer { try? transcriptHandle?.close() }
             log.log("transcript file: \(transcriptURL.lastPathComponent)")
 
+            var lastWrittenChar: Character?
             func appendTranscript(_ text: String) {
                 guard !text.isEmpty else { return }
-                transcriptHandle?.write(Data((text + kind.joinSeparator).utf8))
+                var piece = text
+                if kind == .qwen3, let last = lastWrittenChar {
+                    piece = DemoModel.smartJoin(String(last), text)
+                    piece.removeFirst()
+                }
+                transcriptHandle?.write(Data((piece + kind.joinSeparator).utf8))
+                lastWrittenChar = text.last
             }
 
             if totalSecs <= Self.fullDecodeLimitS {
@@ -369,13 +385,17 @@ final class Transcriber: ObservableObject {
                 // file; each segment is decoded immediately and released,
                 // so peak memory is one slice (~38 MB) + one segment.
                 let vad = try await loadVAD()
+                // Qwen3 用 60s 段:Mac A/B(4h zh + 3h40 en)RTF -21~28%、
+                // 峰值内存仅 +400MB;受控实验(合成音频定长强制截断 +
+                // FLEURS 真值,CER/WER)证实 20s/60s/120s 准确率无差异。
+                // 其余模型(FireRed/Parakeet/SenseVoice)保持 20s。
                 let config = SpeechSegmentConfig(
                     threshold: 0.5,
                     minSpeechMs: 250,
                     minSilenceMs: 500,
                     speechPadMs: 30,
                     mergeGapS: 0,
-                    maxChunkS: 20
+                    maxChunkS: kind == .qwen3 ? 60 : 20
                 )
                 let sliceSamples = 600 * sr
 
@@ -408,12 +428,13 @@ final class Transcriber: ObservableObject {
                         format: "VAD slice %ds…: %d segments in %.2f s",
                         pos / sr, sliceSegments.count, CFAbsoluteTimeGetCurrent() - tVad
                     ))
-                    // Serial per-segment decode for Parakeet. (Batched
-                    // Parakeet decode — generateBatch with length-sorted
-                    // packing — was tried and reverted: -25% wall clock, but
-                    // the library batch path pads rows without an encoder
-                    // mask, which eats tokens at segment tails; real-model
-                    // A/B: "begins in" → "begins", "How much fun?" → "".)
+                    // Serial per-segment decode for Parakeet and SenseVoice.
+                    // (Batched Parakeet decode — generateBatch with
+                    // length-sorted packing — was tried and reverted: -25%
+                    // wall clock, but the library batch path pads rows
+                    // without an encoder mask, which eats tokens at segment
+                    // tails; real-model A/B: "begins in" → "begins", "How
+                    // much fun?" → "".)
                     //
                     // FireRed decodes in length-sorted batches instead: its
                     // autoregressive decode is dispatch-bound (~350 tiny
@@ -421,6 +442,11 @@ final class Transcriber: ObservableObject {
                     // the same as one. The conformer encoder stays
                     // per-segment (no padding mask); cross-attention padding
                     // is masked in the library's generateBatch.
+                    //
+                    // Qwen3 decodes in length-sorted batches too
+                    // (generateBatched: left-padded prompts, pad-masked
+                    // attention, vector-offset RoPE — scalar-offset RoPE
+                    // miscomputes rows > 0 in MLX).
                     let fireRed = model as? FireRedASR2Model
                     if let fireRed, batchSize > 1 {
                         let indexed = sliceSegments.enumerated()
@@ -492,6 +518,61 @@ final class Transcriber: ObservableObject {
                             texts.append(text)
                             appendTranscript(text)
                         }
+                    } else if let qwen = model as? Qwen3ASRModel, batchSize > 1 {
+                        // Qwen3 batched decode (generateBatched): same
+                        // length-sorted grouping as FireRed. Greedy AR decode
+                        // is dispatch-bound (~500 tiny kernels/token), so N
+                        // segments per step amortize weight reads and
+                        // dispatch. Texts buffered per slice and flushed in
+                        // chronological order (groups run length-sorted).
+                        let indexed = sliceSegments.enumerated()
+                            .sorted { $0.element.0.shape[0] < $1.element.0.shape[0] }
+                        var sliceTexts = [String](repeating: "", count: sliceSegments.count)
+                        var groupStart = 0
+                        while groupStart < indexed.count {
+                            let groupEnd = min(groupStart + batchSize, indexed.count)
+                            let group = indexed[groupStart..<groupEnd]
+                            let tBatch = CFAbsoluteTimeGetCurrent()
+                            let outputs: [Qwen3ASRModel.BatchedChunkResult]
+                            if group.count > 1 {
+                                outputs = await Task.detached {
+                                    qwen.generateBatched(
+                                        audioChunks: group.map(\.element.0),
+                                        maxTokens: 2048)
+                                }.value
+                            } else {
+                                let single = await Task.detached {
+                                    qwen.generateBatched(
+                                        audioChunks: [group.first!.element.0],
+                                        maxTokens: 2048)
+                                }.value
+                                outputs = single
+                            }
+                            let batchSecs = CFAbsoluteTimeGetCurrent() - tBatch
+                            inferSecs += batchSecs
+                            for (segmentEntry, output) in zip(group, outputs) {
+                                sliceTexts[segmentEntry.offset] = output.text
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                            segmentCount += group.count
+                            log.log(String(
+                                format: "batch@%d: %d segs in %.2f s, %d chars",
+                                segmentCount - group.count, group.count, batchSecs,
+                                outputs.reduce(0) { $0 + $1.text.count }
+                            ))
+                            if segmentCount % 25 < batchSize {
+                                logMemory("segment \(segmentCount)")
+                            }
+                            let lastEnd = group.map { Double($0.element.1) + Double($0.element.0.shape[0]) / Double(sr) }.max() ?? 0
+                            progress = min((Double(pos) / Double(sr) + lastEnd) / totalSecs, 1)
+                            groupStart = groupEnd
+                        }
+                        // Flush the slice's buffered texts in chronological
+                        // order (batch groups ran in length-sorted order).
+                        for text in sliceTexts where !text.isEmpty {
+                            texts.append(text)
+                            appendTranscript(text)
+                        }
                     } else {
                         for (chunk, off) in sliceSegments {
                             let segSecs = Double(pos) / Double(sr) + Double(off)
@@ -526,12 +607,20 @@ final class Transcriber: ObservableObject {
                 return
             }
 
-            var finalText = texts.joined(separator: kind.joinSeparator)
+            // Qwen3 中英混排:段间按边界字符类型智能补空格,其余模型用
+            // 固定的分隔符。
+            var finalText: String
+            if kind == .qwen3 {
+                finalText = texts.reduce("", DemoModel.smartJoin)
+            } else {
+                finalText = texts.joined(separator: kind.joinSeparator)
+            }
             // 标点恢复:只作用于最终结果文本,不动中间分段/写文件逻辑。
             // SenseVoice/Parakeet/FireRedASR 的输出本身可能带部分标点——
             // 标点模型把已有标点当普通 token 处理,预测结果一般仍合理,
             // 所以不做额外预处理,开关开着就整段过一遍。
-            if punctuationEnabled, let punct = await loadPunct() {
+            // Qwen3-ASR 输出自带标点和 ITN,再过一遍标点模型只会更差,跳过。
+            if punctuationEnabled, kind != .qwen3, let punct = await loadPunct() {
                 step("标点恢复…")
                 let tPunct = CFAbsoluteTimeGetCurrent()
                 // 同步 MLX 推理,放后台线程避免卡住 UI。

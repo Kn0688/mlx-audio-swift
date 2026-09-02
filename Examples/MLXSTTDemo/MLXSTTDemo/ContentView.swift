@@ -6,7 +6,7 @@ struct ContentView: View {
     @StateObject private var transcriber = Transcriber()
     @ObservedObject private var logger = AppLogger.shared
 
-    @State private var selectedModel: DemoModel = .fireRed
+    @State private var selectedModel: DemoModel = .qwen3
     @State private var beamSize = 3
     @State private var batchSize = 4
     // 真机/Mac 双端实测 compiled step 均为净损(where-scatter 全量复制
@@ -44,14 +44,11 @@ struct ContentView: View {
                     Toggle("cross-KV int8", isOn: $useQuantizedCrossKV)
                 }
 
-                if selectedModel == .whisper {
-                    // Whisper 的 compiled step 开关(真机 A/B 用;Mac 上无收益)
-                    Toggle("编译步进 (compiled step)", isOn: $useCompiledStep)
-                }
-
                 // 整段转写完成后对最终结果过一遍标点模型;模型加载失败
-                // 时自动降级为原文
-                Toggle("标点恢复", isOn: $transcriber.punctuationEnabled)
+                // 时自动降级为原文。Qwen3-ASR 输出自带标点,不需要。
+                if selectedModel != .qwen3 {
+                    Toggle("标点恢复", isOn: $transcriber.punctuationEnabled)
+                }
 
                 // MARK: Audio source
                 HStack(spacing: 24) {
@@ -274,7 +271,7 @@ struct ContentView: View {
         let stamp = formatter.string(from: Date())
         var content = transcriber.result
         if !transcriber.stats.isEmpty {
-            content += "\n\n---\n\(selectedModel.title) | beam \(selectedModel == .fireRed ? beamSize : 0) | batch \(selectedModel == .fireRed ? batchSize : 1) | qkv8 \(useQuantizedCrossKV) | \(transcriber.stats)\n"
+            content += "\n\n---\n\(selectedModel.title) | beam \(selectedModel == .fireRed ? beamSize : 0) | batch \((selectedModel == .fireRed || selectedModel == .qwen3) ? batchSize : 1) | qkv8 \(useQuantizedCrossKV) | \(transcriber.stats)\n"
         }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("transcript_\(stamp).txt")

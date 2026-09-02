@@ -523,7 +523,9 @@ public class Qwen3ForcedAlignerModel: Module {
             sanitized[newKey] = value
         }
 
-        return sanitized
+        // The text model is shared with Qwen3ASRModel (fused qkv/gate_up
+        // projections) — apply the same fusion here.
+        return Qwen3ASRModel.fuseProjections(weights: sanitized)
     }
 
     // MARK: - Model Loading

@@ -1950,3 +1950,129 @@ rebase 后按 `CONTRIBUTING.md`(原子 PR、带测试、签名 commit)拆分提�
 - **MLXSTTDemo**(eaf4a3c):重度定制(日志落盘、mem guard、
   hf-mirror 等),更像 fork 私产;若上游想要示例应用再另说。
 - **LEARNING_*.md / 本优化文档**:个人学习材料,不进上游。
+
+## 二十三、已知问题登记(2026-09-01,暂不修)
+
+Qwen3-ASR 选型评测(二十二节之后)中暴露的两个长音频 bug,均不影响
+MLXSTTDemo(demo 走 StreamingAudioLoader 分块解码 + 自有参数路径),
+先登记,后续按需处理:
+
+1. **`loadAudioArray` 超长压缩音频溢出**(`Sources/MLXAudioCore/AudioUtils.swift:62`):
+   4 小时 m4a(44.1 kHz,~6.35 亿采样点)一次性 `AVAudioFile.read(into:)`
+   解码触发 `std::overflow_error`(CoreAudio C++ 内部路径),CLI 直接崩。
+   修法方向:分块读取拼接,或像 demo 一样先落盘 PCM 再读。
+2. **STT CLI `--max-tokens` 是全局预算**(`Sources/Tools/mlx-audio-swift-stt`
+   + Qwen3ASR `generate()` 内 `remainingTokens` 逐块递减):Qwen3 按
+   20 分钟切块识别长音频,但所有块共享一个 token 预算;CLI 默认 2048,
+   第一个块花光后剩余块全部空跑——4h 音频 48s"跑完"且无任何报错,
+   输出被静默截断。修法方向:CLI 默认值调大,或改为每块独立预算。
+
+---
+
+## 二十四、Qwen3-ASR 第一轮:图内回喂 + 投影融合 + 段间批量 decode(2026-09-02)
+
+把 FireRed/Whisper 的优化模式移植到 Qwen3-ASR(0.6B-8bit,encoder
+Conv+Transformer 18 层 fp32 + LLM decoder 28 层 8bit,GQA 16q/8kv 头)。
+动机:真机实测 Qwen3 打平 FireRed 最优配置(RTF 0.124 vs 0.126)且内存
+低 1GB,定为三场景统一模型;但 decode 与 FireRed 一样是 dispatch-bound
+(0.6B 模型每 token ~500 个小 kernel),有系统性收益空间。
+
+### 成本结构(Mac M3 Pro,2min 中文,VAD 60s 段,优化前)
+
+decode 78% / prefill 11% / encoder 10% / mel 1%。decode 每 token
+14.3ms;8bit 权重 ~0.7GB 的带宽下限约 5ms/token → 60% 以上是
+dispatch/同步开销。
+
+### A. 图内回喂(greedy 路径,默认生效)
+
+Whisper 十九节同款:argmax 结果留在设备上直接喂下一步,host 每 8 个
+token 才同步一次读回(查 EOS + 重复兜底)。原实现每 token `.item()`
+完全 drain 流水线。改 `generateSingleChunk` greedy 分支;采样路径
+(temperature>0 / repetitionPenalty≠1.0)保留原逐 token 循环。
+
+### B. decoder QKV + gate/up 投影融合(加载时,默认生效)
+
+Whisper B1 同款:`fuseProjections()` 在 sanitize 阶段把每层
+`q/k/v_proj` 拼成 `qkv_proj`、`gate/up_proj` 拼成 `gate_up_proj`
+(沿输出维 concat;量化权重同样可拼——同输入维 + 同 group_size 时
+packed weight/scales/biases 直接 axis-0 拼接,带形状校验)。encoder
+attention 的 q/k/v(带 bias)同样融合。每 token 少 3 次 GEMM dispatch
+×28 层。`Qwen3ForcedAlignerModel.sanitize` 复用同一融合函数。
+
+### C. 段间批量 decode(generateBatched,默认经 demo batchSize 开启)
+
+最大的结构收益。FireRed 批量证明:dispatch-bound 的 AR decode,N 段
+一批的每步成本≈1 段。Qwen3 是 LLM,批量比 FireRed 难在:prompt 长度
+不一 + KV cache 变长 + RoPE 位置。做法:
+
+- **左填充**到批内最大长度,pad 列在 prefill/decode 全程用加性 mask
+  屏蔽(prefill [B,1,L,L] 因果+去 pad;decode [B,1,1,S] 静态 pad 前缀
+  mask,追加列恒有效);
+- **RoPE 位置直接用列号**(内容从 padLen 开始,一个 per-row 的恒定
+  平移;RoPE 注意力只依赖相对位置,实测 60s/0.5s 混批效果无损);
+- KVCacheSimple 原生支持 B>1(256 步预分配 buffer,无需改);
+- 逐行 EOS 跟踪 + 图内回喂(每 8 token 一块读回,按行状态机截断);
+- 组批按段长排序(沿用 FireRed 模式),结果按原序回排。
+
+### 坑(关键):MLX 标量 offset RoPE 在 B>1 时算错
+
+排查路径(每层排除法,prefill 全 28 层 row-diff=0 → 定位到 decode 第一
+步;再逐项探针:matmul/QuantizedLinear 3D、KV slice 赋值、SDPA GQA+
+strided+Tq=1 全部无错):最终定位到 `MLXFast.RoPE` 的**标量 offset**
+路径——B>1 且 offset>0 时只有第 0 行正确,其余行 maxdiff ~1.2(疑似
+kernel 把标量 offset 只应用到首个 batch 元素)。**向量 offset**
+(`offset: MLXArray`,每 batch 元素一个值)结果完全正确。规避:B>1 时
+`Qwen3ASRTextAttention` 改用向量 offset。此 bug 影响所有"批量 + KV
+cache 步进"用 MLXNN RoPE 的模型;值得单独提 MLX issue。
+
+### 结果(Mac M3 Pro,2min 中文,VAD 60s 段)
+
+| 变体 | RTF | decode ms/token |
+|---|---|---|
+| 基线(优化前) | 0.0643 | 14.3 |
+| +A 图内回喂 | 0.0609 | 12.9 |
+| +B 投影融合 | 0.0613 | 12.5(与 A 合计 -13%) |
+| +C 批量 4 | **0.0437** | —(按段摊销) |
+
+正确性:串行逐字一致;批量与串行全文仅 1 字差(滔不倒→套不到,
+near-tie argmax 翻转,与 FireRed 批量同类的数值噪声)。同段×4 自测:
+四行输出逐字相同。
+
+### 固化的测试
+
+`Qwen3ASRModuleSetupTests` 新增 3 个:融合纯权重(拼接顺序/键清理)、
+融合量化权重(scales/biases 同拼)、不完整三元组跳过。全套 41 通过。
+
+### 未做/负向
+
+- **mel 滤波器/窗缓存**:`computeMelSpectrogram` 每次重建,但 60s 段
+  只占 1%,不值得。
+- **encoder compile**:窗口形状随内容变(按长度分组才固定),trace 复用
+  率低;encoder 只占 10%,先不动。
+- **decode step compile**:FireRed 第十节已证伪(原地 scatter 缺失),
+  同一框架限制直接适用,不重复走。
+- **encoder 跨段合并批量(负结果,已回退)**:试图把 generateBatched
+  内各段的 mel→encoder 合成一次调用。实测更慢(0.044→0.064,最长行
+  的 mel padding 浪费)且行切分对不齐——`getFeatExtractOutputLengths`
+  里 `(inputLengths / 100) * 13` 是**浮点除法**(官方 PyTorch 为整
+  除),整段调用与按 100 帧分块调用结果不同(52 帧:13 vs 7)。这个
+  移植 bug 同时抬高了串行/批量的 numAudioTokens(多出幻影
+  audio_pad,模型可容忍;约占 prefill 的 17%),并导致 encoder 内部
+  window 按虚高长度错位(靠 clamp 兜住,输出仍正常)。**修复它会改
+  变 token 流(影响输出),登记待决策,见二十三节同款流程。**
+- **encoder compile**:窗口形状随内容变(按长度分组才固定),trace 复用
+  率低;encoder 只占 10%,先不动。
+
+### 4h 长音频基准(4h 中文访谈,VAD 60s 段,593 段,含 A+B)
+
+| 变体 | 推理时间 | RTF | 峰值内存 |
+|---|---|---|---|
+| 串行 | 841.2s | 0.0601 | 3060MB |
+| batch4 | 335.3s | 0.0239(-60%) | 4112MB |
+| batch8 | 281.9s | **0.0201(-67%)** | 5349MB |
+
+批量 vs 串行全文相似度:batch4 99.80%、batch8 99.77%(162-186/80750 字,
+argmax tie 翻转,与 FireRed 批量同类的数值噪声)。代价是峰值内存随批
+增大(+1GB / +2.3GB,批内 KV cache);demo 默认 batch4(真机内存留
+余量),batch8 可通过 demo 的批量 Stepper 手动开。
+

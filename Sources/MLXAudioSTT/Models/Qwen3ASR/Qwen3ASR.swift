@@ -300,9 +300,9 @@ class Qwen3ASRAttention: Module {
     let headDim: Int
     let scaling: Float
 
-    @ModuleInfo(key: "q_proj") var qProj: Linear
-    @ModuleInfo(key: "k_proj") var kProj: Linear
-    @ModuleInfo(key: "v_proj") var vProj: Linear
+    // Fused QKV projection (q/k/v are fused into `qkv_proj` at load time —
+    // see `Qwen3ASRModel.fuseProjections`). One matmul instead of three.
+    @ModuleInfo(key: "qkv_proj") var qkvProj: Linear
     @ModuleInfo(key: "out_proj") var outProj: Linear
 
     init(_ config: Qwen3AudioEncoderConfig) {
@@ -314,9 +314,7 @@ class Qwen3ASRAttention: Module {
         precondition(headDim * numHeads == embedDim,
             "embed_dim must be divisible by num_heads")
 
-        self._qProj.wrappedValue = Linear(embedDim, embedDim, bias: true)
-        self._kProj.wrappedValue = Linear(embedDim, embedDim, bias: true)
-        self._vProj.wrappedValue = Linear(embedDim, embedDim, bias: true)
+        self._qkvProj.wrappedValue = Linear(embedDim, 3 * embedDim, bias: true)
         self._outProj.wrappedValue = Linear(embedDim, embedDim, bias: true)
     }
 
@@ -324,13 +322,13 @@ class Qwen3ASRAttention: Module {
         let B = hiddenStates.dim(0)
         let L = hiddenStates.dim(1)
 
-        var queries = qProj(hiddenStates)
-        var keys = kProj(hiddenStates)
-        var values = vProj(hiddenStates)
-
-        queries = queries.reshaped(B, L, numHeads, headDim).transposed(0, 2, 1, 3)
-        keys = keys.reshaped(B, L, numHeads, headDim).transposed(0, 2, 1, 3)
-        values = values.reshaped(B, L, numHeads, headDim).transposed(0, 2, 1, 3)
+        let qkv = qkvProj(hiddenStates)
+        let queries = qkv[0..., 0..., 0..<embedDim]
+            .reshaped(B, L, numHeads, headDim).transposed(0, 2, 1, 3)
+        let keys = qkv[0..., 0..., embedDim..<(2 * embedDim)]
+            .reshaped(B, L, numHeads, headDim).transposed(0, 2, 1, 3)
+        let values = qkv[0..., 0..., (2 * embedDim)...]
+            .reshaped(B, L, numHeads, headDim).transposed(0, 2, 1, 3)
 
         let maskMode: MLXFast.ScaledDotProductAttentionMaskMode = mask != nil ? .array(mask!) : .none
         let attnOutput = MLXFast.scaledDotProductAttention(
@@ -740,14 +738,17 @@ class Qwen3ASRTextAttention: Module {
     let headDim: Int
     let scale: Float
 
-    @ModuleInfo(key: "q_proj") var qProj: Linear
-    @ModuleInfo(key: "k_proj") var kProj: Linear
-    @ModuleInfo(key: "v_proj") var vProj: Linear
+    // Fused QKV projection: one matmul per step instead of three (q/k/v are
+    // fused into `qkv_proj` at load time — see `Qwen3ASRModel.fuseProjections`).
+    // Decode is dispatch-bound, so this removes 2 GEMM dispatches per layer per
+    // token. Qwen3's q/k/v have no bias.
+    @ModuleInfo(key: "qkv_proj") var qkvProj: Linear
     @ModuleInfo(key: "o_proj") var oProj: Linear
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
 
     let rope: RoPE
+    let ropeBase: Float
 
     init(_ config: Qwen3TextConfig, layerIdx: Int) {
         self.hiddenSize = config.hiddenSize
@@ -756,14 +757,14 @@ class Qwen3ASRTextAttention: Module {
         self.headDim = config.headDim
         self.scale = pow(Float(config.headDim), -0.5)
 
-        self._qProj.wrappedValue = Linear(config.hiddenSize, numHeads * headDim, bias: false)
-        self._kProj.wrappedValue = Linear(config.hiddenSize, numKvHeads * headDim, bias: false)
-        self._vProj.wrappedValue = Linear(config.hiddenSize, numKvHeads * headDim, bias: false)
+        self._qkvProj.wrappedValue = Linear(
+            config.hiddenSize, (numHeads + 2 * numKvHeads) * headDim, bias: false)
         self._oProj.wrappedValue = Linear(numHeads * headDim, config.hiddenSize, bias: false)
 
         self._qNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: config.rmsNormEps)
         self._kNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: config.rmsNormEps)
         self.rope = RoPE(dimensions: headDim, traditional: false, base: config.ropeTheta)
+        self.ropeBase = config.ropeTheta
     }
 
     func callAsFunction(
@@ -774,13 +775,13 @@ class Qwen3ASRTextAttention: Module {
         let B = hiddenStates.dim(0)
         let L = hiddenStates.dim(1)
 
-        var queries = qProj(hiddenStates)
-        var keys = kProj(hiddenStates)
-        var values = vProj(hiddenStates)
+        let qSize = numHeads * headDim
+        let kvSize = numKvHeads * headDim
 
-        queries = queries.reshaped(B, L, numHeads, headDim)
-        keys = keys.reshaped(B, L, numKvHeads, headDim)
-        values = values.reshaped(B, L, numKvHeads, headDim)
+        let qkv = qkvProj(hiddenStates)
+        var queries = qkv[0..., 0..., 0..<qSize].reshaped(B, L, numHeads, headDim)
+        var keys = qkv[0..., 0..., qSize..<(qSize + kvSize)].reshaped(B, L, numKvHeads, headDim)
+        var values = qkv[0..., 0..., (qSize + kvSize)...].reshaped(B, L, numKvHeads, headDim)
 
         // Apply Q/K normalization before transpose
         queries = qNorm(queries)
@@ -792,9 +793,22 @@ class Qwen3ASRTextAttention: Module {
 
         // Apply RoPE using the pre-update cache offset, matching the previous
         // manual cache.update + scaledDotProductAttention sequence.
+        // NOTE: scalar-offset RoPE miscomputes rows > 0 for batched inputs
+        // (probed: maxdiff ~1.2 on rows 1..B-1 with offset>0, row 0 fine);
+        // use the vector-offset variant whenever B > 1.
         if let cache = cache {
-            queries = rope(queries, offset: cache.offset)
-            keys = rope(keys, offset: cache.offset)
+            if B > 1 {
+                let offsets = MLXArray([Int32](repeating: Int32(cache.offset), count: B))
+                queries = MLXFast.RoPE(
+                    queries, dimensions: headDim, traditional: false, base: ropeBase,
+                    scale: 1.0, offset: offsets)
+                keys = MLXFast.RoPE(
+                    keys, dimensions: headDim, traditional: false, base: ropeBase,
+                    scale: 1.0, offset: offsets)
+            } else {
+                queries = rope(queries, offset: cache.offset)
+                keys = rope(keys, offset: cache.offset)
+            }
         } else {
             queries = rope(queries)
             keys = rope(keys)
@@ -818,18 +832,26 @@ class Qwen3ASRTextAttention: Module {
 // MARK: - Text Decoder MLP
 
 class Qwen3ASRTextMLP: Module {
-    @ModuleInfo(key: "gate_proj") var gateProj: Linear
-    @ModuleInfo(key: "up_proj") var upProj: Linear
+    let intermediateSize: Int
+
+    // Fused gate/up projection: one matmul per step instead of two (fused at
+    // load time — see `Qwen3ASRModel.fuseProjections`). Decode is
+    // dispatch-bound, so this removes 1 GEMM dispatch per layer per token.
+    @ModuleInfo(key: "gate_up_proj") var gateUpProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
 
     init(_ config: Qwen3TextConfig) {
-        self._gateProj.wrappedValue = Linear(config.hiddenSize, config.intermediateSize, bias: false)
-        self._upProj.wrappedValue = Linear(config.hiddenSize, config.intermediateSize, bias: false)
+        self.intermediateSize = config.intermediateSize
+        self._gateUpProj.wrappedValue = Linear(
+            config.hiddenSize, 2 * config.intermediateSize, bias: false)
         self._downProj.wrappedValue = Linear(config.intermediateSize, config.hiddenSize, bias: false)
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        return downProj(silu(gateProj(x)) * upProj(x))
+        let fused = gateUpProj(x)
+        let gate = fused[0..., 0..., 0..<intermediateSize]
+        let up = fused[0..., 0..., intermediateSize...]
+        return downProj(silu(gate) * up)
     }
 }
 
@@ -892,7 +914,8 @@ public class Qwen3ASRTextModel: Module {
     public func callAsFunction(
         inputIds: MLXArray? = nil,
         inputsEmbeds: MLXArray? = nil,
-        cache: [KVCache]? = nil
+        cache: [KVCache]? = nil,
+        attentionMaskArray: MLXArray? = nil
     ) -> MLXArray {
         var h: MLXArray
         if let embeds = inputsEmbeds {
@@ -903,7 +926,12 @@ public class Qwen3ASRTextModel: Module {
             fatalError("Either inputIds or inputsEmbeds must be provided")
         }
 
-        let mask = Self.attentionMask(h: h, cache: cache?.first)
+        let mask: MLXFast.ScaledDotProductAttentionMaskMode
+        if let attentionMaskArray {
+            mask = .array(attentionMaskArray)
+        } else {
+            mask = Self.attentionMask(h: h, cache: cache?.first)
+        }
 
         let caches = cache ?? [KVCache?](repeating: nil, count: layers.count)
         for (i, layer) in layers.enumerated() {
@@ -1228,10 +1256,14 @@ public class Qwen3ASRModel: Module {
             fatalError("Tokenizer not loaded")
         }
 
+        let timingEnabled = ProcessInfo.processInfo.environment["QWEN3_TIMING"] != nil
+        let t0 = CFAbsoluteTimeGetCurrent()
+
         let eosTokenIds = [151645, 151643]
         let prefillStepSize = 2048
 
         let (inputFeatures, featureAttentionMask, numAudioTokens) = preprocessAudio(audio)
+        let t1 = CFAbsoluteTimeGetCurrent()
         let inputIds = buildPrompt(
             numAudioTokens: numAudioTokens,
             context: context,
@@ -1241,6 +1273,7 @@ public class Qwen3ASRModel: Module {
 
         let audioFeatures = getAudioFeatures(inputFeatures, featureAttentionMask: featureAttentionMask)
         eval(audioFeatures)
+        let t2 = CFAbsoluteTimeGetCurrent()
 
         let embeds = model.embedTokens(inputIds)
         let inputsEmbeds = mergeAudioFeatures(
@@ -1284,69 +1317,299 @@ public class Qwen3ASRModel: Module {
         }
         var prevTokenArr = firstLast.argMax(axis: -1)
         asyncEval(prevTokenArr)
+        let t3 = CFAbsoluteTimeGetCurrent()
 
         var generatedTokens: [Int] = []
 
-        // AR loop with asyncEval pipelining: while CPU is consuming token N
-        // (item() blocks briefly), GPU computes token N+1 in the background.
-        for tokenIndex in 0..<maxTokens {
-            let prevTokenInt = prevTokenArr.item(Int.self)
+        if temperature <= 0 && repetitionPenalty == 1.0 {
+            // Greedy with in-graph token feedback (mirrors WhisperModel): the
+            // argmax stays on device and feeds the next step directly; the host
+            // syncs once per block to check EOS and collect tokens. Every
+            // per-token `.item()` drains the GPU pipeline; block sync removes that.
+            let feedbackBlock = 8
+            var pending: [MLXArray] = []
+            pending.reserveCapacity(feedbackBlock)
+            var finished = false
 
-            if eosTokenIds.contains(prevTokenInt) {
-                break
+            var tokenArr = prevTokenArr.asType(.int32).reshaped([1])
+            var step = 0
+            while step < maxTokens && !finished {
+                pending.append(tokenArr)
+
+                if pending.count == feedbackBlock || step == maxTokens - 1 {
+                    let block = MLX.concatenated(pending, axis: -1).asArray(Int32.self)
+                    for t in block {
+                        let ti = Int(t)
+                        if eosTokenIds.contains(ti) { finished = true; break }
+                        generatedTokens.append(ti)
+                    }
+                    pending.removeAll(keepingCapacity: true)
+
+                    // Backstop: if last 24 tokens have <=3 unique IDs, force-stop
+                    // to prevent multi-GB KV cache growth and minutes-long stalls.
+                    if !finished && generatedTokens.count >= 24 {
+                        let tail = generatedTokens.suffix(24)
+                        if Set(tail).count <= 3 {
+                            finished = true
+                        }
+                    }
+                    if generatedTokens.count % 256 < feedbackBlock { Memory.clearCache() }
+                    if finished { break }
+                }
+
+                let nextLogits = callAsFunction(
+                    inputIds: tokenArr.reshaped([1, 1]),
+                    cache: cache
+                )
+                tokenArr = nextLogits[0..., -1, 0...]
+                    .argMax(axis: -1).asType(.int32).reshaped([1])
+                asyncEval(tokenArr)  // submit without blocking; bounds lazy-graph growth
+                step += 1
             }
-            generatedTokens.append(prevTokenInt)
+        } else {
+            // AR loop with asyncEval pipelining: while CPU is consuming token N
+            // (item() blocks briefly), GPU computes token N+1 in the background.
+            for tokenIndex in 0..<maxTokens {
+                let prevTokenInt = prevTokenArr.item(Int.self)
 
-            // Backstop for greedy callers (penalty == 1.0): if last 24 tokens have
-            // <=3 unique IDs, force-stop to prevent multi-GB KV cache growth and
-            // minutes-long stalls. Disabled when caller opts into repetitionPenalty
-            // (the proper fix) to avoid truncating legitimately repetitive speech.
-            if repetitionPenalty == 1.0 && generatedTokens.count >= 24 {
-                let tail = generatedTokens.suffix(24)
-                if Set(tail).count <= 3 {
+                if eosTokenIds.contains(prevTokenInt) {
                     break
                 }
-            }
+                generatedTokens.append(prevTokenInt)
 
-            if tokenIndex == maxTokens - 1 {
-                break
-            }
+                // Backstop for greedy callers (penalty == 1.0): if last 24 tokens have
+                // <=3 unique IDs, force-stop to prevent multi-GB KV cache growth and
+                // minutes-long stalls. Disabled when caller opts into repetitionPenalty
+                // (the proper fix) to avoid truncating legitimately repetitive speech.
+                if repetitionPenalty == 1.0 && generatedTokens.count >= 24 {
+                    let tail = generatedTokens.suffix(24)
+                    if Set(tail).count <= 3 {
+                        break
+                    }
+                }
 
-            let nextInArr = MLXArray([Int32(prevTokenInt)]).expandedDimensions(axis: 0)
-            let nextLogits = callAsFunction(inputIds: nextInArr, cache: cache)
-            var nextLast = nextLogits[0..., -1, 0...]
-            if temperature > 0 {
-                nextLast = nextLast / temperature
-            }
-            // Sign-aware repetition penalty (mlx-lm style): downweight recently-seen
-            // tokens so the model can escape greedy local minima.
-            if repetitionPenalty != 1.0 && !generatedTokens.isEmpty {
-                let contextSize = max(1, repetitionContextSize)
-                let recent = Array(generatedTokens.suffix(contextSize)).map { Int32($0) }
-                let recentArr = MLXArray(recent)
-                let logitsForRecent = nextLast[0..., recentArr]
-                let penalty = MLXArray(repetitionPenalty)
-                let penalized = MLX.where(
-                    logitsForRecent .> 0,
-                    logitsForRecent / penalty,
-                    logitsForRecent * penalty
-                )
-                nextLast[0..., recentArr] = penalized
-            }
-            let nextTokenArr = nextLast.argMax(axis: -1)
-            asyncEval(nextTokenArr)
+                if tokenIndex == maxTokens - 1 {
+                    break
+                }
 
-            prevTokenArr = nextTokenArr
+                let nextInArr = MLXArray([Int32(prevTokenInt)]).expandedDimensions(axis: 0)
+                let nextLogits = callAsFunction(inputIds: nextInArr, cache: cache)
+                var nextLast = nextLogits[0..., -1, 0...]
+                if temperature > 0 {
+                    nextLast = nextLast / temperature
+                }
+                // Sign-aware repetition penalty (mlx-lm style): downweight recently-seen
+                // tokens so the model can escape greedy local minima.
+                if repetitionPenalty != 1.0 && !generatedTokens.isEmpty {
+                    let contextSize = max(1, repetitionContextSize)
+                    let recent = Array(generatedTokens.suffix(contextSize)).map { Int32($0) }
+                    let recentArr = MLXArray(recent)
+                    let logitsForRecent = nextLast[0..., recentArr]
+                    let penalty = MLXArray(repetitionPenalty)
+                    let penalized = MLX.where(
+                        logitsForRecent .> 0,
+                        logitsForRecent / penalty,
+                        logitsForRecent * penalty
+                    )
+                    nextLast[0..., recentArr] = penalized
+                }
+                let nextTokenArr = nextLast.argMax(axis: -1)
+                asyncEval(nextTokenArr)
 
-            if tokenIndex > 0 && tokenIndex % 256 == 0 {
-                Memory.clearCache()
+                prevTokenArr = nextTokenArr
+
+                if tokenIndex > 0 && tokenIndex % 256 == 0 {
+                    Memory.clearCache()
+                }
             }
         }
 
         let decodedText = tokenizer.decode(tokens: generatedTokens)
         let parsed = parseGeneratedChunk(decodedText, forcedLanguage: language)
 
+        if timingEnabled {
+            let t4 = CFAbsoluteTimeGetCurrent()
+            let line = String(
+                format: "TIMING chunk: mel=%.3fs enc=%.3fs prefill=%.3fs dec=%.3fs tokens=%d\n",
+                t1 - t0, t2 - t1, t3 - t2, t4 - t3, generatedTokens.count)
+            FileHandle.standardError.write(line.data(using: .utf8)!)
+        }
+
         return (parsed.text, parsed.language, promptTokenCount, generatedTokens.count)
+    }
+
+    // MARK: - Batched Generation
+
+    /// One row of `generateBatched` output.
+    public struct BatchedChunkResult: Sendable {
+        public let text: String
+        public let language: String?
+        public let promptTokens: Int
+        public let generationTokens: Int
+    }
+
+    /// Greedy batched generation over multiple audio chunks: left-padded
+    /// prompts, one shared decode loop. Decode at batch 1 is dispatch- and
+    /// bandwidth-bound (every token re-reads all decoder weights and submits
+    /// ~500 tiny kernels); batching amortizes both across rows.
+    ///
+    /// Implementation notes:
+    /// - Rows are left-padded; positions are column indices, so row b's
+    ///   content starts at RoPE position `padLen_b` instead of 0 (a uniform
+    ///   per-row shift). Pad columns are masked out of attention during both
+    ///   prefill and decode.
+    /// - In-graph token feedback (same as the serial greedy path): argmax
+    ///   stays on device; the host drains one block of K tokens per sync to
+    ///   check EOS per row.
+    /// - Greedy only (temperature = 0); the serial path covers sampling.
+    public func generateBatched(
+        audioChunks: [MLXArray],
+        maxTokens: Int = 8192,
+        context: String = "",
+        language: String? = nil
+    ) -> [BatchedChunkResult] {
+        guard let tokenizer = tokenizer else {
+            fatalError("Tokenizer not loaded")
+        }
+        let forcedLanguage = normalizeLanguageName(language)
+        let B = audioChunks.count
+
+        if B <= 1 {
+            let r = generateSingleChunk(
+                audio: audioChunks[0], maxTokens: maxTokens, temperature: 0,
+                context: context, language: forcedLanguage)
+            return [
+                BatchedChunkResult(
+                    text: r.text, language: r.language,
+                    promptTokens: r.promptTokens, generationTokens: r.generationTokens)
+            ]
+        }
+
+        let eosTokenIds = [151645, 151643]
+
+        // Per-row inputs: mel → encoder → prompt embeds with audio spliced in
+        // NOTE: cross-segment encoder batching was tried and reverted — the
+        // encoder's per-100-frame chunk token accounting
+        // (getFeatExtractOutputLengths) doesn't line up with a single
+        // whole-length call (see OPTIMIZATION_NOTES 二十三/二十四), so row
+        // splits misalign. Encoder is only ~10% of inference; not worth it.
+        var embedsList: [MLXArray] = []
+        var lens: [Int] = []
+        for audio in audioChunks {
+            let (inputFeatures, featureAttentionMask, numAudioTokens) = preprocessAudio(audio)
+            let inputIds = buildPrompt(
+                numAudioTokens: numAudioTokens, context: context, language: forcedLanguage)
+            let audioFeatures = getAudioFeatures(
+                inputFeatures, featureAttentionMask: featureAttentionMask)
+            eval(audioFeatures)
+            let embeds = model.embedTokens(inputIds)
+            embedsList.append(
+                mergeAudioFeatures(
+                    inputsEmbeds: embeds, audioFeatures: audioFeatures.asType(embeds.dtype),
+                    inputIds: inputIds))
+            lens.append(inputIds.dim(1))
+        }
+
+        let maxL = lens.max() ?? 0
+        let hiddenDim = embedsList[0].dim(2)
+        let dtype = embedsList[0].dtype
+        let pads = lens.map { maxL - $0 }
+
+        // Left-pad rows to maxL and stack: [B, maxL, hidden]
+        let batchEmbeds = MLX.stacked(
+            embedsList.enumerated().map { (i, e) in
+                pads[i] > 0
+                    ? MLX.concatenated(
+                        [MLX.zeros([pads[i], hiddenDim], dtype: dtype),
+                         e.squeezed(axis: 0)], axis: 0)
+                    : e.squeezed(axis: 0)
+            }, axis: 0)
+
+        // Prefill mask [B, 1, maxL, maxL]: causal + drop pad columns
+        var maskValues = [Float](repeating: -1e9, count: B * maxL * maxL)
+        for b in 0..<B {
+            let lo = pads[b]
+            for r in lo..<maxL {
+                let base = (b * maxL + r) * maxL
+                for c in lo...r { maskValues[base + c] = 0 }
+            }
+        }
+        let prefillMask = MLXArray(maskValues).reshaped(B, 1, maxL, maxL).asType(dtype)
+
+        // Decode-time pad mask [B, 1, 1, maxL]; appended KV columns are always
+        // valid, so the per-step mask extends this with zeros.
+        var padMaskValues = [Float](repeating: 0, count: B * maxL)
+        for b in 0..<B {
+            for c in 0..<pads[b] { padMaskValues[b * maxL + c] = -1e9 }
+        }
+        let padMask = MLXArray(padMaskValues).reshaped(B, 1, 1, maxL).asType(dtype)
+
+        let cache = makeCache()
+
+        let prefillHidden = model(
+            inputsEmbeds: batchEmbeds, cache: cache, attentionMaskArray: prefillMask)
+        let prefillLogits =
+            lmHead?(prefillHidden) ?? model.embedTokens.asLinear(prefillHidden)
+        var tokenArr = prefillLogits[0..., -1, 0...].argMax(axis: -1).asType(.int32)  // [B]
+        asyncEval(tokenArr)
+
+        var generated: [[Int]] = [[Int]](repeating: [], count: B)
+        var rowDone = [Bool](repeating: false, count: B)
+        var liveRows = B
+
+        // In-graph token feedback: sync once per block (see generateSingleChunk).
+        let feedbackBlock = 8
+        var pending: [MLXArray] = []
+        pending.reserveCapacity(feedbackBlock)
+
+        var step = 0
+        while step < maxTokens && liveRows > 0 {
+            pending.append(tokenArr)
+
+            if pending.count == feedbackBlock || step == maxTokens - 1 {
+                let block = MLX.stacked(pending, axis: 0).asArray(Int32.self)  // [K, B]
+                let K = pending.count
+                for b in 0..<B where !rowDone[b] {
+                    for k in 0..<K {
+                        let t = Int(block[k * B + b])
+                        if eosTokenIds.contains(t) {
+                            rowDone[b] = true
+                            liveRows -= 1
+                            break
+                        }
+                        generated[b].append(t)
+                    }
+                    // Repetition backstop (same contract as generateSingleChunk)
+                    if !rowDone[b] && generated[b].count >= 24 {
+                        if Set(generated[b].suffix(24)).count <= 3 {
+                            rowDone[b] = true
+                            liveRows -= 1
+                        }
+                    }
+                }
+                pending.removeAll(keepingCapacity: true)
+                if liveRows == 0 { break }
+                if step % 256 < feedbackBlock { Memory.clearCache() }
+            }
+
+            let stepMask = MLX.concatenated(
+                [padMask, MLX.zeros([B, 1, 1, step + 1], dtype: dtype)], axis: -1)
+            let hidden = model(
+                inputIds: tokenArr.reshaped(B, 1), cache: cache,
+                attentionMaskArray: stepMask)
+            let logits = lmHead?(hidden) ?? model.embedTokens.asLinear(hidden)
+            tokenArr = logits[0..., -1, 0...].argMax(axis: -1).asType(.int32)
+            asyncEval(tokenArr)
+            step += 1
+        }
+
+        return (0..<B).map { b in
+            let text = tokenizer.decode(tokens: generated[b])
+            let parsed = parseGeneratedChunk(text, forcedLanguage: forcedLanguage)
+            return BatchedChunkResult(
+                text: parsed.text, language: parsed.language,
+                promptTokens: lens[b], generationTokens: generated[b].count)
+        }
     }
 
     // MARK: - Generation
@@ -1629,6 +1892,75 @@ public class Qwen3ASRModel: Module {
 
     // MARK: - Weight Sanitization
 
+    /// Fuse decoder self-attn q/k/v and MLP gate/up projections into single
+    /// matrices (`qkv_proj`, `gate_up_proj`). Decode is dispatch-bound; fused
+    /// projections cut 3 GEMM dispatches per layer per token. Handles both
+    /// plain weights (`.weight`) and affine-quantized weights
+    /// (`.weight`/`.scales`/`.biases`) — quantized tensors concatenate along
+    /// the output dim when bits/groupSize match (same input dim + same
+    /// scales width).
+    public static func fuseProjections(weights: [String: MLXArray]) -> [String: MLXArray] {
+        var out = weights
+
+        func fuse3(_ prefix: String, _ a: String, _ b: String, _ c: String, fused: String) {
+            let keys = [a, b, c].map { "\(prefix)\($0)" }
+            guard let w0 = out[keys[0] + ".weight"],
+                  let w1 = out[keys[1] + ".weight"],
+                  let w2 = out[keys[2] + ".weight"] else { return }
+            out[fused + ".weight"] = MLX.concatenated([w0, w1, w2], axis: 0)
+            for suffix in [".scales", ".biases", ".bias"] {
+                guard let s0 = out[keys[0] + suffix],
+                      let s1 = out[keys[1] + suffix],
+                      let s2 = out[keys[2] + suffix] else { continue }
+                precondition(
+                    s0.shape.dropFirst() == s1.shape.dropFirst()
+                        && s0.shape.dropFirst() == s2.shape.dropFirst(),
+                    "fuseProjections: incompatible quantized shapes at \(prefix) "
+                        + "(mixed bits/group_size is unsupported)")
+                out[fused + suffix] = MLX.concatenated([s0, s1, s2], axis: 0)
+            }
+            for k in keys {
+                out.removeValue(forKey: k + ".weight")
+                out.removeValue(forKey: k + ".scales")
+                out.removeValue(forKey: k + ".biases")
+                out.removeValue(forKey: k + ".bias")
+            }
+        }
+
+        func fuse2(_ prefix: String, _ a: String, _ b: String, fused: String) {
+            let keys = [a, b].map { "\(prefix)\($0)" }
+            guard let w0 = out[keys[0] + ".weight"],
+                  let w1 = out[keys[1] + ".weight"] else { return }
+            out[fused + ".weight"] = MLX.concatenated([w0, w1], axis: 0)
+            for suffix in [".scales", ".biases"] {
+                guard let s0 = out[keys[0] + suffix],
+                      let s1 = out[keys[1] + suffix] else { continue }
+                precondition(
+                    s0.shape.dropFirst() == s1.shape.dropFirst(),
+                    "fuseProjections: incompatible quantized shapes at \(prefix) "
+                        + "(mixed bits/group_size is unsupported)")
+                out[fused + suffix] = MLX.concatenated([s0, s1], axis: 0)
+            }
+            for k in keys {
+                out.removeValue(forKey: k + ".weight")
+                out.removeValue(forKey: k + ".scales")
+                out.removeValue(forKey: k + ".biases")
+            }
+        }
+
+        for key in weights.keys {
+            if key.hasSuffix(".self_attn.q_proj.weight") {
+                let prefix = String(key.dropLast("q_proj.weight".count))
+                fuse3(prefix, "q_proj", "k_proj", "v_proj", fused: prefix + "qkv_proj")
+            } else if key.hasSuffix(".mlp.gate_proj.weight") {
+                let prefix = String(key.dropLast("gate_proj.weight".count))
+                fuse2(prefix, "gate_proj", "up_proj", fused: prefix + "gate_up_proj")
+            }
+        }
+
+        return out
+    }
+
     public static func sanitize(weights: [String: MLXArray], skipLmHead: Bool = true) -> [String: MLXArray] {
         var sanitized: [String: MLXArray] = [:]
         let isFormatted = !weights.keys.contains { $0.hasPrefix("thinker.") }
@@ -1654,7 +1986,7 @@ public class Qwen3ASRModel: Module {
             sanitized[newKey] = value
         }
 
-        return sanitized
+        return fuseProjections(weights: sanitized)
     }
 
     // MARK: - Tokenizer JSON Generation

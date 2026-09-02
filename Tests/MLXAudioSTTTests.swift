@@ -1850,6 +1850,76 @@ struct Qwen3ASRModuleSetupTests {
         #expect(sanitized["lm_head.weight"] != nil)
         #expect(sanitized["model.norm.weight"] != nil)
     }
+
+    @Test func qwen3ASRFuseProjectionsFusesPlainWeights() {
+        let q = MLXArray.ones([16, 8])
+        let k = MLXArray.ones([8, 8]) * 2
+        let v = MLXArray.ones([8, 8]) * 3
+        let g = MLXArray.ones([32, 8]) * 4
+        let u = MLXArray.ones([32, 8]) * 5
+        let weights: [String: MLXArray] = [
+            "model.layers.0.self_attn.q_proj.weight": q,
+            "model.layers.0.self_attn.k_proj.weight": k,
+            "model.layers.0.self_attn.v_proj.weight": v,
+            "model.layers.0.mlp.gate_proj.weight": g,
+            "model.layers.0.mlp.up_proj.weight": u,
+            "model.layers.0.mlp.down_proj.weight": MLXArray.ones([8, 32]),
+        ]
+
+        let fused = Qwen3ASRModel.fuseProjections(weights: weights)
+
+        // qkv fused along output rows; originals removed
+        let qkv = fused["model.layers.0.self_attn.qkv_proj.weight"]!
+        #expect(qkv.shape == [32, 8])
+        #expect(qkv[16, 0].item(Float.self) == 2.0)  // first row of k
+        #expect(qkv[24, 0].item(Float.self) == 3.0)  // first row of v
+        #expect(fused["model.layers.0.self_attn.q_proj.weight"] == nil)
+        #expect(fused["model.layers.0.self_attn.k_proj.weight"] == nil)
+        #expect(fused["model.layers.0.self_attn.v_proj.weight"] == nil)
+
+        let gateUp = fused["model.layers.0.mlp.gate_up_proj.weight"]!
+        #expect(gateUp.shape == [64, 8])
+        #expect(gateUp[32, 0].item(Float.self) == 5.0)  // first row of up
+        #expect(fused["model.layers.0.mlp.down_proj.weight"] != nil)
+    }
+
+    @Test func qwen3ASRFuseProjectionsFusesQuantizedWeights() {
+        // Quantized triple: packed weight + scales + quantization biases
+        let w = MLXArray.ones([16, 4], dtype: .uint32)
+        let s = MLXArray.ones([16, 2])
+        let b = MLXArray.ones([16, 2]) * 7
+        let weights: [String: MLXArray] = [
+            "model.layers.0.self_attn.q_proj.weight": w,
+            "model.layers.0.self_attn.q_proj.scales": s,
+            "model.layers.0.self_attn.q_proj.biases": b,
+            "model.layers.0.self_attn.k_proj.weight": w,
+            "model.layers.0.self_attn.k_proj.scales": s,
+            "model.layers.0.self_attn.k_proj.biases": b,
+            "model.layers.0.self_attn.v_proj.weight": w,
+            "model.layers.0.self_attn.v_proj.scales": s,
+            "model.layers.0.self_attn.v_proj.biases": b,
+        ]
+
+        let fused = Qwen3ASRModel.fuseProjections(weights: weights)
+
+        #expect(fused["model.layers.0.self_attn.qkv_proj.weight"]?.shape == [48, 4])
+        #expect(fused["model.layers.0.self_attn.qkv_proj.scales"]?.shape == [48, 2])
+        #expect(fused["model.layers.0.self_attn.qkv_proj.biases"]?.shape == [48, 2])
+        #expect(fused["model.layers.0.self_attn.q_proj.weight"] == nil)
+    }
+
+    @Test func qwen3ASRFuseProjectionsSkipsIncompleteTriple() {
+        // Missing v_proj: keys must pass through untouched
+        let weights: [String: MLXArray] = [
+            "model.layers.0.self_attn.q_proj.weight": MLXArray.ones([16, 8]),
+            "model.layers.0.self_attn.k_proj.weight": MLXArray.ones([8, 8]),
+        ]
+
+        let fused = Qwen3ASRModel.fuseProjections(weights: weights)
+
+        #expect(fused["model.layers.0.self_attn.q_proj.weight"] != nil)
+        #expect(fused["model.layers.0.self_attn.qkv_proj.weight"] == nil)
+    }
 }
 
 struct MossTranscribeDiarizeModuleSetupTests {
