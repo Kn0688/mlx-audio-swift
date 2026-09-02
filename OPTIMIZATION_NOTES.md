@@ -2076,3 +2076,38 @@ argmax tie 翻转,与 FireRed 批量同类的数值噪声)。代价是峰值内�
 增大(+1GB / +2.3GB,批内 KV cache);demo 默认 batch4(真机内存留
 余量),batch8 可通过 demo 的批量 Stepper 手动开。
 
+
+## 二十五、Qwen3-ASR 有损量化轮:三者皆不落地(2026-09-02)
+
+对 Qwen3-ASR-0.6B(基线 repo:mlx-community/Qwen3-ASR-0.6B-8bit,decoder
+已 8bit、audio tower BF16 未量化)测了三个有损方向,结论全部不落地,
+仅留记录。基准:Mac M3 Pro,VAD 60s 段,batch4。
+
+### decoder 4bit(mlx-community/Qwen3-ASR-0.6B-4bit)——否决
+
+- 2min RTF 0.0457 vs 8bit 0.0428,**无速度收益**(decode 是派发瓶颈,
+  反量化开销抵消带宽收益)
+- 相似度 93.8%,且是实质退化:Anthropic→"O P P E C"、咱们呢→"Zetta"
+  等实体错误。LLM 逐 token 自回归会放大量化误差,4bit 对实体伤害大。
+
+### KV int8(自注意力 KV cache 量化)——否决
+
+- 2min RTF 0.0717 vs 0.0428,**慢 68%**。QuantizedKVCache 每个 token 都
+  要量化新 KV + 两次 quantized matmul,在派发瓶颈的 decode 循环里是纯
+  负优化。与 FireRed 的 cross-KV int8 不同:那个只量化一次(encoder
+  输出),这个每步都量化。
+- 附带修了真 bug:量化 cache + GQA 时 quantizedScaledDotProductAttention
+  产出 5D scores [B, kvHeads, repeats, L, S],4D mask 需扩维才能广播。
+  (开关与修复随本轮回滚,未保留;若日后重开 KV 量化需重新加回。)
+
+### audio tower 8bit(111 个 Linear 张量 BF16→int8 g64)——有效但用户决定不落地
+
+- 4h 中文:RTF 0.0239→0.0219(-8.4%),峰值内存 4112→3033MB(-1GB),
+  模型文件 969→816MB
+- 准确率:4h 中文相似度 99.52%;FLEURS 9 语言 300 条短音频逐条对照,
+  各语言均值 99.06%-99.97%,最差单样本是德语数字写法差异
+  ("vierhundert drei"→"403"),无实体/语义退化
+- 验证过完整落地路径:权重级导出(mx.quantized 逐张量)+ loader 改为
+  "按 checkpoint 是否携带 scales 决定量化"(向后兼容)。因用户对任何
+  有损改动保持保守,决定不采用;若日后内存吃紧可重开,实验代码在
+  .scratch/vad-bench(--atq / --kv8 / export-atq 模式)。
