@@ -1548,9 +1548,14 @@ public class Qwen3ASRModel: Module {
 
         let prefillHidden = model(
             inputsEmbeds: batchEmbeds, cache: cache, attentionMaskArray: prefillMask)
+        // Only the last position's logits are needed (left-padding puts every
+        // row's last real token at index maxL-1). Computing the lm_head over
+        // the full [B, maxL] sequence materializes a [B, maxL, 151936] logits
+        // tensor — ~1 GB at B=4 / maxL≈800, which OOM-kills on device.
+        let lastHidden = prefillHidden[0..., -1, 0...]  // [B, hidden]
         let prefillLogits =
-            lmHead?(prefillHidden) ?? model.embedTokens.asLinear(prefillHidden)
-        var tokenArr = prefillLogits[0..., -1, 0...].argMax(axis: -1).asType(.int32)  // [B]
+            lmHead?(lastHidden) ?? model.embedTokens.asLinear(lastHidden)
+        var tokenArr = prefillLogits.argMax(axis: -1).asType(.int32)  // [B]
         asyncEval(tokenArr)
 
         var generated: [[Int]] = [[Int]](repeating: [], count: B)

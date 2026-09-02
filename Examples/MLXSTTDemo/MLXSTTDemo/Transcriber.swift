@@ -532,6 +532,11 @@ final class Transcriber: ObservableObject {
                         while groupStart < indexed.count {
                             let groupEnd = min(groupStart + batchSize, indexed.count)
                             let group = indexed[groupStart..<groupEnd]
+                            log.log(String(
+                                format: "batch start: %d segs (max %.1fs), phys=%dMB",
+                                group.count,
+                                Double(group.map(\.element.0.shape[0]).max() ?? 0) / Double(sr),
+                                Self.physFootprintMB()))
                             let tBatch = CFAbsoluteTimeGetCurrent()
                             let outputs: [Qwen3ASRModel.BatchedChunkResult]
                             if group.count > 1 {
