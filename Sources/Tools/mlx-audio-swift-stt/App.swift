@@ -78,6 +78,11 @@ private struct Options {
     var prefillStepSize = 2048
     var genKwargsRaw: String? = nil
     var text = ""
+    var longform = false
+    var beamSize = 3
+    var batchSize = 1
+    var vadMaxChunk: Float = 0
+    var punct: Longform.PunctMode = .auto
 
     var temperature: Float? = nil
     var topP: Float? = nil
@@ -139,6 +144,26 @@ private struct Options {
             case "--text":
                 guard let v = it.next() else { throw CLIError.missingValue(arg) }
                 options.text = v
+            case "--longform":
+                options.longform = true
+            case "--beam-size":
+                guard let v = it.next() else { throw CLIError.missingValue(arg) }
+                guard let value = Int(v) else { throw CLIError.invalidValue(arg, v) }
+                options.beamSize = value
+            case "--batch-size":
+                guard let v = it.next() else { throw CLIError.missingValue(arg) }
+                guard let value = Int(v) else { throw CLIError.invalidValue(arg, v) }
+                options.batchSize = value
+            case "--vad-max-chunk":
+                guard let v = it.next() else { throw CLIError.missingValue(arg) }
+                guard let value = Float(v) else { throw CLIError.invalidValue(arg, v) }
+                options.vadMaxChunk = value
+            case "--punct":
+                guard let v = it.next() else { throw CLIError.missingValue(arg) }
+                guard let mode = Longform.PunctMode(rawValue: v.lowercased()) else {
+                    throw CLIError.invalidValue(arg, v)
+                }
+                options.punct = mode
             case "--help", "-h":
                 printUsage()
                 exit(0)
@@ -241,6 +266,17 @@ private struct Options {
                                             stream, text, verbose, context, prefill_step_size,
                                             frame_threshold
               --text <text>                 Alignment text (required for forced aligner models)
+              --longform                    Long-audio pipeline: video audio extraction, streaming
+                                            16 kHz decode, Silero VAD segmentation, optional batch
+                                            decode and punctuation restoration. Supports mp4/mov input.
+              --beam-size <int>             FireRedASR2 beam size. Default: 3
+              --batch-size <int>            Batched decode group size (FireRedASR2/Qwen3-ASR only,
+                                            longform mode). Default: 1 (serial)
+              --vad-max-chunk <float>       Max VAD segment seconds. Default: 0 = auto
+                                            (60 for Qwen3-ASR, 20 for other models)
+              --punct <auto|on|off>         Punctuation restoration (CT-Transformer, Chinese-oriented).
+                                            Default: auto (on for FireRedASR2/SenseVoice, off for
+                                            Parakeet/Qwen3-ASR which punctuate natively)
               -h, --help                    Show this help
             """
         )
@@ -267,6 +303,12 @@ enum App {
         }
 
         let model = try await loadModel(repo: options.model)
+
+        if options.longform {
+            try await runLongform(options: options, model: model, inputURL: inputURL)
+            return
+        }
+
         let (inputSampleRate, inputAudio) = try loadAudioArray(from: inputURL)
         let audio = try prepareAudioForSTT(inputAudio, inputSampleRate: inputSampleRate, targetSampleRate: 16000)
 
@@ -355,6 +397,80 @@ enum App {
                 print("Transcription:\n\(output.text.prefix(500))")
             }
         }
+    }
+
+    /// Long-form path: video extraction + streaming PCM decode + VAD
+    /// segmentation + (optionally batched) decode + punctuation restoration.
+    /// Raw segment texts are appended to the .txt output as they finish so a
+    /// crash mid-run doesn't lose completed work; the final write (any
+    /// format) overwrites with the punctuated full text.
+    private static func runLongform(options: Options, model: LoadedModel, inputURL: URL) async throws {
+        guard case .stt(let sttModel) = model else {
+            fputs("Error: --longform is not supported for forced aligner models.\n", stderr)
+            exit(1)
+        }
+
+        if options.verbose {
+            print("==========")
+            print("Audio path: \(inputURL.path)")
+            print("Output path: \(options.outputPath!).\(options.format.rawValue)")
+            print("Format: \(options.format.rawValue)")
+            print("Longform: beam=\(options.beamSize), batch=\(options.batchSize), "
+                + "vadMaxChunk=\(options.vadMaxChunk), punct=\(options.punct.rawValue)")
+        }
+
+        let startTime = CFAbsoluteTimeGetCurrent()
+
+        // Incremental crash-safe record (raw, unpunctuated segment texts).
+        let incrementalURL = outputURL(stem: options.outputPath!, ext: "txt")
+        FileManager.default.createFile(atPath: incrementalURL.path, contents: nil)
+        let incrementalHandle = try? FileHandle(forWritingTo: incrementalURL)
+
+        let result = try await Longform.run(
+            model: sttModel,
+            inputURL: inputURL,
+            options: Longform.Options(
+                beamSize: options.beamSize,
+                batchSize: options.batchSize,
+                vadMaxChunk: options.vadMaxChunk,
+                punct: options.punct,
+                language: normalizeLanguage(options.language),
+                maxTokens: options.maxTokens,
+                verbose: options.verbose
+            ),
+            incrementalWrite: { text in
+                incrementalHandle?.write(Data((text + "\n").utf8))
+            }
+        )
+        try? incrementalHandle?.close()
+
+        guard !result.text.isEmpty else {
+            fputs("No speech detected.\n", stderr)
+            return
+        }
+
+        let output = STTOutput(
+            text: result.text,
+            segments: result.segments.map {
+                ["text": $0.text, "start": $0.start, "end": $0.end]
+            },
+            language: options.language,
+            promptTokens: 0,
+            generationTokens: 0,
+            totalTokens: 0,
+            promptTps: 0,
+            generationTps: 0,
+            totalTime: result.inferSeconds,
+            peakMemoryUsage: Double(Memory.peakMemory) / 1_073_741_824
+        )
+        try writeOutput(output, format: options.format, outputPathStem: options.outputPath!)
+
+        let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+        print(String(
+            format: "Saved: %@.%@ | audio %.1f s | %d segments | infer %.1f s | RTF %.3f | total %.1f s",
+            options.outputPath!, options.format.rawValue,
+            result.totalSeconds, result.segments.count, result.inferSeconds, result.rtf, elapsed
+        ))
     }
 
     private static func runStreaming(

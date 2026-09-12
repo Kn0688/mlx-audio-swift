@@ -284,7 +284,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "mlx-audio-swift-stt",
-            dependencies: ["MLXAudioCore", "MLXAudioSTT"],
+            dependencies: ["MLXAudioCore", "MLXAudioSTT", "MLXAudioVAD", "MLXAudioPunct"],
             path: "Sources/Tools/mlx-audio-swift-stt",
             exclude: [
                 "README.md"

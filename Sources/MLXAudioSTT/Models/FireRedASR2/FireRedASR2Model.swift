@@ -667,8 +667,8 @@ struct FireRedASR2DecoderKVBufferCache {
     init(batch: Int, nHead: Int, dK: Int, capacity: Int) {
         // fp16: the valid prefix is re-read in full on every decode step, so
         // the cache dtype directly sets per-step attention read traffic.
-        self.keys = MLXArray.zeros([batch, nHead, capacity, dK], type: Float16.self)
-        self.values = MLXArray.zeros([batch, nHead, capacity, dK], type: Float16.self)
+        self.keys = MLXArray.zeros([batch, nHead, capacity, dK], dtype: .float16)
+        self.values = MLXArray.zeros([batch, nHead, capacity, dK], dtype: .float16)
         self.length = 0
     }
 }
@@ -1176,7 +1176,10 @@ final class FireRedASR2TransformerDecoder: Module {
             let tPadded = ((t + 63) / 64) * 64
             let valid = MLXArray((0..<tPadded).map { Int32($0) }) .< Int32(t)
             let zero = MLXArray.zeros([tPadded], dtype: .float16)
-            let negInf = MLXArray.full([tPadded], values: MLXArray(Float16(-3e4)), dtype: .float16)
+            // Float16 typed scalars are gated on !arch(x86_64) in mlx-swift —
+            // construct as Float and let full()'s dtype cast do the fp16
+            // conversion so this also builds for the iOS simulator.
+            let negInf = MLXArray.full([tPadded], values: MLXArray(Float(-3e4)), dtype: .float16)
             return MLX.where(valid, zero, negInf)
                 .reshaped([1, 1, 1, tPadded])
         }
@@ -1499,7 +1502,7 @@ final class FireRedASR2TransformerDecoder: Module {
             }
             let zero = MLXArray.zeros(mask.shape, dtype: .float16)
             let negInf = MLXArray.full(
-                mask.shape, values: MLXArray(Float16(-3e4)), dtype: .float16)
+                mask.shape, values: MLXArray(Float(-3e4)), dtype: .float16)
             let additive = MLX.where(mask, zero, negInf)
                 .expandedDimensions(axis: 1)
                 .expandedDimensions(axis: 1)

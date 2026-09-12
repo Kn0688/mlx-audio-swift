@@ -16,6 +16,15 @@ packages:
   swift-huggingface:
     url: https://github.com/huggingface/swift-huggingface.git
     exactVersion: 0.8.1
+  # Declared explicitly so the Embedding bench can link MLXEmbedders /
+  # Tokenizers products; versions are pinned by the seeded
+  # Package.resolved (from the root package), same as the STT dependencies.
+  mlx-swift-lm:
+    url: https://github.com/ml-explore/mlx-swift-lm.git
+    from: 3.31.3
+  swift-transformers:
+    url: https://github.com/huggingface/swift-transformers.git
+    from: 1.1.6
 
 targets:
   MLXSTTDemo:
@@ -36,6 +45,14 @@ targets:
         product: MLXAudioPunct
       - package: swift-huggingface
         product: HuggingFace
+      - package: mlx-swift-lm
+        product: MLXEmbedders
+      - package: swift-transformers
+        product: Tokenizers
+      # TurboQuant 向量索引(embedding bench 的近似检索对比);静态库不嵌入。
+      # 仓库外本地路径,见 docs/superpowers/specs/2026-09-04-turbovec-bench-demo-design.md
+      - framework: ../../../../deep-dive-vector/on-device/turbovec-ios/dist/turbovec.xcframework
+        embed: false
     settings:
       base:
         CURRENT_PROJECT_VERSION: 1

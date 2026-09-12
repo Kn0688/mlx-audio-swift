@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var recorder = AudioRecorder()
     @StateObject private var transcriber = Transcriber()
+    @StateObject private var bench = EmbeddingBench()
     @ObservedObject private var logger = AppLogger.shared
 
     @State private var selectedModel: DemoModel = .qwen3
@@ -19,6 +20,11 @@ struct ContentView: View {
     @State private var useQuantizedCrossKV = true
     @State private var audioURL: URL?
     @State private var showImporter = false
+    @State private var textURL: URL?
+    @State private var showTextImporter = false
+    @State private var embBatchSize = 8
+    @State private var embChunkTokens = 512
+    @State private var embDim = 1024
     @State private var showPermissionAlert = false
     @State private var shareItem: URL?
     @State private var showShareSheet = false
@@ -137,13 +143,68 @@ struct ContentView: View {
                     .font(.callout)
                 }
 
-                if transcriber.loadedModel != nil {
+                if transcriber.loadedModel != nil || bench.isLoaded {
                     Button("释放模型内存", role: .destructive) {
                         transcriber.unload()
+                        bench.unload()
                         transcriber.status = "模型已卸载"
                     }
                     .font(.caption)
                 }
+
+                // MARK: Embedding benchmark
+                // 导入外部文本,用 Qwen3-Embedding-0.6B-4bit 分块批量编码,
+                // 性能数据(逐 batch 耗时/吞吐/内存)写日志文件,不刷 UI。
+                DisclosureGroup("Embedding 测试") {
+                    VStack(spacing: 8) {
+                        HStack {
+                            Button {
+                                showTextImporter = true
+                            } label: {
+                                Label("导入文本", systemImage: "doc.text")
+                            }
+                            .disabled(bench.isBusy || transcriber.isBusy)
+                            if let textURL {
+                                Text(textURL.lastPathComponent)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Stepper("batch: \(embBatchSize)", value: $embBatchSize, in: 1 ... 16)
+                        Stepper("chunk tokens: \(embChunkTokens)", value: $embChunkTokens, in: 128 ... 1024, step: 128)
+                        // MRL 截断维度:编码耗时相同,差异在向量体积和检索带宽
+                        Picker("向量维度", selection: $embDim) {
+                            Text("1024").tag(1024)
+                            Text("512").tag(512)
+                        }
+                        .pickerStyle(.segmented)
+                        if let textURL {
+                            Button {
+                                startEmbeddingBench(url: textURL)
+                            } label: {
+                                Label("开始测试", systemImage: "speedometer")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(bench.isBusy || transcriber.isBusy)
+                        }
+                        if bench.isBusy {
+                            ProgressView(value: bench.progress)
+                        }
+                        if !bench.status.isEmpty {
+                            Text(bench.status)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        if !bench.stats.isEmpty {
+                            Text(bench.stats)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption)
+                }
+                .font(.callout)
 
                 // MARK: Log (crash-safe, file-backed)
                 DisclosureGroup("日志", isExpanded: $showLog) {
@@ -190,6 +251,13 @@ struct ContentView: View {
                 allowsMultipleSelection: false
             ) { result in
                 handleImport(result)
+            }
+            .fileImporter(
+                isPresented: $showTextImporter,
+                allowedContentTypes: [.plainText, .utf8PlainText],
+                allowsMultipleSelection: false
+            ) { result in
+                handleTextImport(result)
             }
             .sheet(isPresented: $showShareSheet) {
                 if let shareItem {
@@ -262,6 +330,37 @@ struct ContentView: View {
         case .failure(let error):
             AppLogger.shared.log("ERROR picker: \(String(reflecting: error))")
             transcriber.status = "导入失败:\(error.localizedDescription)"
+        }
+    }
+
+    private func handleTextImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let src = urls.first else { return }
+            AppLogger.shared.log("text import start: \(src.lastPathComponent)")
+            let accessed = src.startAccessingSecurityScopedResource()
+            defer { if accessed { src.stopAccessingSecurityScopedResource() } }
+            let dst = FileManager.default.temporaryDirectory
+                .appendingPathComponent("text_\(Int(Date().timeIntervalSince1970)).txt")
+            do {
+                try? FileManager.default.removeItem(at: dst)
+                try FileManager.default.copyItem(at: src, to: dst)
+                textURL = dst
+                AppLogger.shared.log("text import done: \(src.lastPathComponent)")
+            } catch {
+                AppLogger.shared.log("ERROR text import: \(String(reflecting: error))")
+                bench.status = "导入失败:\(error.localizedDescription)"
+            }
+        case .failure(let error):
+            AppLogger.shared.log("ERROR text picker: \(String(reflecting: error))")
+            bench.status = "导入失败:\(error.localizedDescription)"
+        }
+    }
+
+    private func startEmbeddingBench(url: URL) {
+        AppLogger.shared.log("tap embedding bench: \(url.lastPathComponent)")
+        Task {
+            await bench.run(url: url, batchSize: embBatchSize, chunkTokens: embChunkTokens, dim: embDim)
         }
     }
 

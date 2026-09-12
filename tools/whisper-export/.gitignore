@@ -1,5 +1,0 @@
-.build/
-build/
-*.xcresult
-.DS_Store
-Package.resolved
