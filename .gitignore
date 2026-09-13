@@ -5,9 +5,11 @@
 .DS_Store
 .xcbkptlist
 .claude
+.omo/
 Examples/VoicesApp/Config/Local.xcconfig
 Examples/SimpleChat/Config/Local.xcconfig
 Examples/SimpleChat/SimpleChat.xcodeproj/
+Examples/MLXSTTDemo/build_release/
 xcuserdata/*
 *.pbxproj
 *.resolved
