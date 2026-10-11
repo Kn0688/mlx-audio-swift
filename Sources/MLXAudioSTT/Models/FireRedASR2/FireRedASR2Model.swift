@@ -1464,7 +1464,7 @@ final class FireRedASR2TransformerDecoder: Module {
         lengthPenalty: Float = 0.6,
         eosPenalty: Float = 1.0,
         useCompiledStep: Bool = false,
-        crossKVQuantizeBits: Int? = nil
+        crossKVQuantizeBits: Int? = nil,
         // 中止钩子(iOS 退后台):见 beamSearch 同名参数说明。
         shouldAbort: (@Sendable () -> Bool)? = nil
     ) -> [(sequence: [Int32], confidences: [Float])] {
