@@ -1144,6 +1144,10 @@ final class FireRedASR2TransformerDecoder: Module {
         softmaxSmoothing: Float = 1.25,
         lengthPenalty: Float = 0.6,
         eosPenalty: Float = 1.0,
+        // 中止钩子(iOS 退后台):每个解码步循环顶部检查一次,命中立即 break,
+        // 不再提交任何 GPU 工作(后台提交会被 Metal 拒绝、mlx-c 抛 C++ 异常杀进程)。
+        // 返回的将是部分结果,调用方约定必须丢弃并视本次识别为已取消。
+        shouldAbort: (@Sendable () -> Bool)? = nil,
         // Compiled decode step: correct but not faster than the buffer path
         // in benchmarks (the where-scatter over the full capacity adds GPU
         // work that offsets the dispatch savings), so it stays opt-in.
@@ -1226,6 +1230,8 @@ final class FireRedASR2TransformerDecoder: Module {
         }
 
         for step in 0..<maxDecode {
+            // 退后台中止:必须在任何 GPU 提交(decodeOneStep*/eval)之前停下。
+            if let shouldAbort, shouldAbort() { break }
             let logits: MLXArray
             if compiledStepActive, let compiledStep, let writeMaskAll, let attnMaskAll,
                 let crossKVDense {
@@ -1459,6 +1465,8 @@ final class FireRedASR2TransformerDecoder: Module {
         eosPenalty: Float = 1.0,
         useCompiledStep: Bool = false,
         crossKVQuantizeBits: Int? = nil
+        // 中止钩子(iOS 退后台):见 beamSearch 同名参数说明。
+        shouldAbort: (@Sendable () -> Bool)? = nil
     ) -> [(sequence: [Int32], confidences: [Float])] {
         let segmentCount = encoderOutput.shape[0]
         let beamCount = max(1, beamSize)
@@ -1553,6 +1561,8 @@ final class FireRedASR2TransformerDecoder: Module {
         }
 
         for step in 0..<maxDecode {
+            // 退后台中止:必须在任何 GPU 提交(decodeOneStep*/eval)之前停下。
+            if let shouldAbort, shouldAbort() { break }
             let logits: MLXArray
             if compiledStepActive, let compiledStep, let writeMaskAll, let attnMaskAll,
                 let crossKVDense {
@@ -1895,7 +1905,10 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         eosPenalty: Float = 1.0,
         maxLen: Int = 0,
         language: String? = nil,
-        crossKVQuantizeBits: Int? = nil
+        crossKVQuantizeBits: Int? = nil,
+        // 中止钩子(iOS 退后台):encoder 之后/每个解码步循环顶部检查,命中立即停,
+        // 不再提交 GPU 工作;返回部分结果,调用方必须丢弃并视本次识别为已取消。
+        shouldAbort: (@Sendable () -> Bool)? = nil
     ) -> STTOutput {
         let startTime = CFAbsoluteTimeGetCurrent()
         let timingEnabled = ProcessInfo.processInfo.environment["FIRERED_TIMING"] == "1"
@@ -1913,6 +1926,12 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         eval(encoderOutput)
         let encoderTime = CFAbsoluteTimeGetCurrent()
 
+        // encoder 输出已就位、解码开始前:若已退后台,在此停下,不进解码循环。
+        if let shouldAbort, shouldAbort() {
+            return STTOutput(text: "", language: language,
+                             totalTime: CFAbsoluteTimeGetCurrent() - startTime)
+        }
+
         let (sequence, confidenceScores) = decoder.beamSearch(
             encoderOutput: encoderOutput,
             beamSize: beamSize,
@@ -1920,7 +1939,8 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             softmaxSmoothing: softmaxSmoothing,
             lengthPenalty: lengthPenalty,
             eosPenalty: eosPenalty,
-            crossKVQuantizeBits: crossKVQuantizeBits
+            crossKVQuantizeBits: crossKVQuantizeBits,
+            shouldAbort: shouldAbort
         )
         if timingEnabled {
             let decodeTime = CFAbsoluteTimeGetCurrent()
@@ -1982,7 +2002,10 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         maxLen: Int = 0,
         language: String? = nil,
         useCompiledStep: Bool = false,
-        crossKVQuantizeBits: Int? = nil
+        crossKVQuantizeBits: Int? = nil,
+        // 中止钩子(iOS 退后台):逐段 encode 循环与每个解码步循环顶部检查,命中立即停,
+        // 不再提交 GPU 工作;返回部分结果,调用方必须丢弃并视本次识别为已取消。
+        shouldAbort: (@Sendable () -> Bool)? = nil
     ) -> [STTOutput] {
         let startTime = CFAbsoluteTimeGetCurrent()
         let timingEnabled = ProcessInfo.processInfo.environment["FIRERED_TIMING"] == "1"
@@ -1992,7 +2015,7 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
                 audio: segments[0], beamSize: beamSize,
                 softmaxSmoothing: softmaxSmoothing, lengthPenalty: lengthPenalty,
                 eosPenalty: eosPenalty, maxLen: maxLen, language: language,
-                crossKVQuantizeBits: crossKVQuantizeBits)]
+                crossKVQuantizeBits: crossKVQuantizeBits, shouldAbort: shouldAbort)]
         }
 
         // Per-segment encode (unpadded, so no encoder mask needed).
@@ -2001,6 +2024,8 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
         var encoderOutputs: [MLXArray] = []
         encoderOutputs.reserveCapacity(segments.count)
         for segment in segments {
+            // 退后台中止:必须在下一段 encoder(GPU 工作)开始之前停下。
+            if let shouldAbort, shouldAbort() { break }
             let t0 = CFAbsoluteTimeGetCurrent()
             var features = FireRedASR2Audio.extractFbank(segment)
             if let cmvnMeans, let cmvnIstd {
@@ -2013,6 +2038,15 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             fbankSecs += t1 - t0
             encoderSecs += t2 - t1
             encoderOutputs.append(output)
+        }
+
+        // encode 阶段被退后台中止:本批识别作废,返回空结果(调用方约定丢弃)。
+        if encoderOutputs.count < segments.count {
+            return segments.map { _ in STTOutput(text: "", totalTime: CFAbsoluteTimeGetCurrent() - startTime) }
+        }
+        // 解码开始前最后一道闸:pad/beam search 会产生大量 GPU 提交,后台必须停。
+        if let shouldAbort, shouldAbort() {
+            return segments.map { _ in STTOutput(text: "", totalTime: CFAbsoluteTimeGetCurrent() - startTime) }
         }
 
         // Pad to a common frame count and build the cross-attention mask.
@@ -2039,7 +2073,8 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             lengthPenalty: lengthPenalty,
             eosPenalty: eosPenalty,
             useCompiledStep: useCompiledStep,
-            crossKVQuantizeBits: crossKVQuantizeBits
+            crossKVQuantizeBits: crossKVQuantizeBits,
+            shouldAbort: shouldAbort
         )
         let decodeSecs = CFAbsoluteTimeGetCurrent() - decodeStart
         lastBatchTiming = FireRedASR2BatchTiming(

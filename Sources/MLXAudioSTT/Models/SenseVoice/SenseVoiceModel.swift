@@ -463,8 +463,16 @@ public final class SenseVoiceModel: Module, STTGenerationModel {
         audio: MLXArray,
         language: String = "auto",
         useITN: Bool = false,
-        verbose: Bool = false
+        verbose: Bool = false,
+        // 中止钩子(iOS 退后台):单次前向前检查一次,命中直接返回空文本,
+        // 不产生 GPU 提交(后台提交会被 Metal 拒绝、mlx-c 抛 C++ 异常杀进程)。
+        // 调用方约定命中后丢弃结果并视本次识别为已取消。
+        shouldAbort: (@Sendable () -> Bool)? = nil
     ) -> STTOutput {
+        // 单次前向是提交 GPU 工作的第一步:退后台时必须在此前停下。
+        if let shouldAbort, shouldAbort() {
+            return STTOutput(text: "", language: language)
+        }
         let features = extractFeatures(audio).expandedDimensions(axis: 0)
         let logProbs = self(features, language: language, useITN: useITN)[0]
         let richInfo = extractRichInfo(logProbs[0..<4])

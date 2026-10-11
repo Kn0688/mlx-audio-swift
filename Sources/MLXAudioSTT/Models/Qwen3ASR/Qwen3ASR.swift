@@ -1250,7 +1250,10 @@ public class Qwen3ASRModel: Module {
         context: String,
         language: String?,
         repetitionPenalty: Float = 1.0,
-        repetitionContextSize: Int = 32
+        repetitionContextSize: Int = 32,
+        // 中止钩子(iOS 退后台):prefill/解码每步循环顶部检查,命中立即停,
+        // 不再提交 GPU 工作;返回部分结果,调用方必须丢弃并视本次识别为已取消。
+        shouldAbort: (@Sendable () -> Bool)? = nil
     ) -> (text: String, language: String?, promptTokens: Int, generationTokens: Int) {
         guard let tokenizer = tokenizer else {
             fatalError("Tokenizer not loaded")
@@ -1289,6 +1292,8 @@ public class Qwen3ASRModel: Module {
         let totalTokens = inputIds.dim(1)
         var processedTokens = 0
         while totalTokens - processedTokens > 1 {
+            // 退后台中止:必须在下一次前向提交(GPU 工作)之前停下。
+            if let shouldAbort, shouldAbort() { break }
             let remaining = (totalTokens - processedTokens) - 1
             let n = min(prefillStepSize, remaining)
             let chunkIds = inputIds[0..., processedTokens..<(processedTokens + n)]
@@ -1334,6 +1339,8 @@ public class Qwen3ASRModel: Module {
             var tokenArr = prevTokenArr.asType(.int32).reshaped([1])
             var step = 0
             while step < maxTokens && !finished {
+                // 退后台中止:必须在下一次前向提交(GPU 工作)之前停下。
+                if let shouldAbort, shouldAbort() { break }
                 pending.append(tokenArr)
 
                 if pending.count == feedbackBlock || step == maxTokens - 1 {
@@ -1370,6 +1377,8 @@ public class Qwen3ASRModel: Module {
             // AR loop with asyncEval pipelining: while CPU is consuming token N
             // (item() blocks briefly), GPU computes token N+1 in the background.
             for tokenIndex in 0..<maxTokens {
+                // 退后台中止:必须在 .item()(GPU 同步)与下一次前向提交之前停下。
+                if let shouldAbort, shouldAbort() { break }
                 let prevTokenInt = prevTokenArr.item(Int.self)
 
                 if eosTokenIds.contains(prevTokenInt) {
@@ -1466,7 +1475,10 @@ public class Qwen3ASRModel: Module {
         audioChunks: [MLXArray],
         maxTokens: Int = 8192,
         context: String = "",
-        language: String? = nil
+        language: String? = nil,
+        // 中止钩子(iOS 退后台):逐行 encode 与每个解码步循环顶部检查,命中立即停,
+        // 不再提交 GPU 工作;返回部分结果,调用方必须丢弃并视本次识别为已取消。
+        shouldAbort: (@Sendable () -> Bool)? = nil
     ) -> [BatchedChunkResult] {
         guard let tokenizer = tokenizer else {
             fatalError("Tokenizer not loaded")
@@ -1477,7 +1489,7 @@ public class Qwen3ASRModel: Module {
         if B <= 1 {
             let r = generateSingleChunk(
                 audio: audioChunks[0], maxTokens: maxTokens, temperature: 0,
-                context: context, language: forcedLanguage)
+                context: context, language: forcedLanguage, shouldAbort: shouldAbort)
             return [
                 BatchedChunkResult(
                     text: r.text, language: r.language,
@@ -1496,6 +1508,8 @@ public class Qwen3ASRModel: Module {
         var embedsList: [MLXArray] = []
         var lens: [Int] = []
         for audio in audioChunks {
+            // 退后台中止:必须在下一行 encoder(GPU 工作)开始之前停下。
+            if let shouldAbort, shouldAbort() { break }
             let (inputFeatures, featureAttentionMask, numAudioTokens) = preprocessAudio(audio)
             let inputIds = buildPrompt(
                 numAudioTokens: numAudioTokens, context: context, language: forcedLanguage)
@@ -1569,6 +1583,8 @@ public class Qwen3ASRModel: Module {
 
         var step = 0
         while step < maxTokens && liveRows > 0 {
+            // 退后台中止:必须在下一次前向提交(GPU 工作)之前停下。
+            if let shouldAbort, shouldAbort() { break }
             pending.append(tokenArr)
 
             if pending.count == feedbackBlock || step == maxTokens - 1 {
@@ -1629,7 +1645,9 @@ public class Qwen3ASRModel: Module {
         chunkDuration: Float = 1200.0,
         minChunkDuration: Float = 1.0,
         repetitionPenalty: Float = 1.0,
-        repetitionContextSize: Int = 32
+        repetitionContextSize: Int = 32,
+        // 中止钩子(iOS 退后台):透传到 generateSingleChunk,见该参数说明。
+        shouldAbort: (@Sendable () -> Bool)? = nil
     ) -> STTOutput {
         let startTime = Date()
         let forcedLanguage = normalizeLanguageName(language)
@@ -1651,6 +1669,8 @@ public class Qwen3ASRModel: Module {
 
         for (chunkAudio, offsetSec) in chunks {
             if remainingTokens <= 0 { break }
+            // 退后台中止:必须在下一 chunk 的 encoder(GPU 工作)开始之前停下。
+            if let shouldAbort, shouldAbort() { break }
 
             let actualChunkDuration = Float(chunkAudio.dim(0)) / Float(sampleRate)
 
@@ -1661,7 +1681,8 @@ public class Qwen3ASRModel: Module {
                 context: context,
                 language: forcedLanguage,
                 repetitionPenalty: repetitionPenalty,
-                repetitionContextSize: repetitionContextSize
+                repetitionContextSize: repetitionContextSize,
+                shouldAbort: shouldAbort
             )
 
             allTexts.append(result.text)
