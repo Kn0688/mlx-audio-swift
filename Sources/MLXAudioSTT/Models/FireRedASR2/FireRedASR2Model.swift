@@ -1939,8 +1939,8 @@ public final class FireRedASR2Model: Module, STTGenerationModel {
             softmaxSmoothing: softmaxSmoothing,
             lengthPenalty: lengthPenalty,
             eosPenalty: eosPenalty,
-            crossKVQuantizeBits: crossKVQuantizeBits,
-            shouldAbort: shouldAbort
+            shouldAbort: shouldAbort,
+            crossKVQuantizeBits: crossKVQuantizeBits
         )
         if timingEnabled {
             let decodeTime = CFAbsoluteTimeGetCurrent()
