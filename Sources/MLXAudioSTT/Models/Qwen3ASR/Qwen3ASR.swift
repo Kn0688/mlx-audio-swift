@@ -1338,12 +1338,21 @@ public class Qwen3ASRModel: Module {
 
             var tokenArr = prevTokenArr.asType(.int32).reshaped([1])
             var step = 0
+            // 中止修复标志:shouldAbort 命中后先补一次 flush(不得再提交 GPU),
+            // 把 GPU 已算出的已提交 token 收进结果,再整体退出。
+            var aborted = false
             while step < maxTokens && !finished {
                 // 退后台中止:必须在下一次前向提交(GPU 工作)之前停下。
-                if let shouldAbort, shouldAbort() { break }
-                pending.append(tokenArr)
+                if !aborted, let shouldAbort, shouldAbort() {
+                    // 当前一步 tokenArr 已由上轮 asyncEval 提交(GPU 已算);
+                    // 把 pending 里尚未 flush 的 + 这一步一并收尾,不重复。
+                    pending.append(tokenArr)
+                    aborted = true
+                }
+                if aborted, pending.isEmpty { break }
+                if !aborted { pending.append(tokenArr) }
 
-                if pending.count == feedbackBlock || step == maxTokens - 1 {
+                if pending.count == feedbackBlock || step == maxTokens - 1 || aborted {
                     let block = MLX.concatenated(pending, axis: -1).asArray(Int32.self)
                     for t in block {
                         let ti = Int(t)
@@ -1363,6 +1372,9 @@ public class Qwen3ASRModel: Module {
                     if generatedTokens.count % 256 < feedbackBlock { Memory.clearCache() }
                     if finished { break }
                 }
+
+                // 中止修复:不再前向/不再提交,仅让上面的 flush 分支循环至收尾。
+                if aborted { continue }
 
                 let nextLogits = callAsFunction(
                     inputIds: tokenArr.reshaped([1, 1]),
@@ -1583,8 +1595,25 @@ public class Qwen3ASRModel: Module {
 
         var step = 0
         while step < maxTokens && liveRows > 0 {
-            // 退后台中止:必须在下一次前向提交(GPU 工作)之前停下。
-            if let shouldAbort, shouldAbort() { break }
+            // 退后台中止:先把当批已生成的 token 收进结果(修复),再退出;
+            // 不得再做任何 GPU 提交。
+            if let shouldAbort, shouldAbort() {
+                let inFlight = pending.count + 1  // 当步 tokenArr 已由上轮 asyncEval 提交
+                if inFlight > 0 {
+                    var capture = pending
+                    capture.append(tokenArr)
+                    let block = MLX.stacked(capture, axis: 0).asArray(Int32.self)  // [K,B]
+                    let K = capture.count
+                    for b in 0..<B where !rowDone[b] {
+                        for k in 0..<K {
+                            let t = Int(block[k * B + b])
+                            if eosTokenIds.contains(t) { rowDone[b] = true; liveRows -= 1; break }
+                            generated[b].append(t)
+                        }
+                    }
+                }
+                break
+            }
             pending.append(tokenArr)
 
             if pending.count == feedbackBlock || step == maxTokens - 1 {
