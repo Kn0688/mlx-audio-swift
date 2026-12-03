@@ -28,6 +28,26 @@ final class MingFeedForward: Module {
     func callAsFunction(_ x: MLXArray) -> MLXArray { fc2(geluApproximate(fc1(x))) }
 }
 
+final class MingRotaryCache: @unchecked Sendable {
+    private struct Key: Hashable {
+        let headDim: Int
+        let sequenceLength: Int
+    }
+    private var tables: [Key: (MLXArray, MLXArray)] = [:]
+    var count: Int { tables.count }
+
+    func table(headDim: Int, sequenceLength: Int) -> (MLXArray, MLXArray) {
+        let key = Key(headDim: headDim, sequenceLength: sequenceLength)
+        if let cached = tables[key] { return cached }
+        let powers = MLXArray(stride(from: 0, to: headDim, by: 2)).asType(.float32) / Float(headDim)
+        let frequencies = 1 / pow(MLXArray(Float(10000)), powers)
+        let phase = MLXArray(0..<sequenceLength).asType(.float32)[0..., .newAxis] * frequencies[.newAxis]
+        let table = (cos(phase)[.newAxis, .newAxis], sin(phase)[.newAxis, .newAxis])
+        tables[key] = table
+        return table
+    }
+}
+
 final class MingAttention: Module {
     @ModuleInfo(key: "to_q") var q: Linear
     @ModuleInfo(key: "to_k") var k: Linear
@@ -35,17 +55,14 @@ final class MingAttention: Module {
     @ModuleInfo var out: Linear
     let heads: Int
     let headDim: Int
-    init(_ dim: Int, heads: Int) {
+    let rotaryCache: MingRotaryCache
+    init(_ dim: Int, heads: Int, rotaryCache: MingRotaryCache = MingRotaryCache()) {
         self.heads = heads; self.headDim = dim / heads
+        self.rotaryCache = rotaryCache
         _q.wrappedValue = Linear(dim, dim); _k.wrappedValue = Linear(dim, dim)
         _v.wrappedValue = Linear(dim, dim); _out.wrappedValue = Linear(dim, dim)
     }
-    private func rotary(_ x: MLXArray) -> MLXArray {
-        // The Ming DiT rotates adjacent pairs after FP32 phase generation.
-        let powers = MLXArray(stride(from: 0, to: headDim, by: 2)).asType(.float32) / Float(headDim)
-        let frequencies = 1 / pow(MLXArray(Float(10000)), powers)
-        let phase = MLXArray(0..<x.dim(2)).asType(.float32)[0..., .newAxis] * frequencies[.newAxis]
-        let c = cos(phase)[.newAxis, .newAxis]; let s = sin(phase)[.newAxis, .newAxis]
+    private func rotary(_ x: MLXArray, _ c: MLXArray, _ s: MLXArray) -> MLXArray {
         let pairs = x.reshaped(x.dim(0), heads, x.dim(2), headDim / 2, 2)
         let even = pairs[0..., 0..., 0..., 0..., 0]
         let odd = pairs[0..., 0..., 0..., 0..., 1]
@@ -53,8 +70,9 @@ final class MingAttention: Module {
     }
     func callAsFunction(_ x: MLXArray, mask: MLXArray?) -> MLXArray {
         let b = x.dim(0), t = x.dim(1)
-        let queries = rotary(q(x).reshaped(b, t, heads, headDim).transposed(0, 2, 1, 3))
-        let keys = rotary(k(x).reshaped(b, t, heads, headDim).transposed(0, 2, 1, 3))
+        let (c, s) = rotaryCache.table(headDim: headDim, sequenceLength: t)
+        let queries = rotary(q(x).reshaped(b, t, heads, headDim).transposed(0, 2, 1, 3), c, s)
+        let keys = rotary(k(x).reshaped(b, t, heads, headDim).transposed(0, 2, 1, 3), c, s)
         let values = v(x).reshaped(b, t, heads, headDim).transposed(0, 2, 1, 3)
         var output = out(MLXFast.scaledDotProductAttention(queries: queries, keys: keys, values: values,
             scale: 1 / sqrt(Float(headDim)), mask: .none).transposed(0, 2, 1, 3).reshaped(b, t, -1))
@@ -68,10 +86,10 @@ final class MingDiTBlock: Module {
     let attn: MingAttention
     let norm2: RMSNorm
     let mlp: MingFeedForward
-    init(_ config: MingTransformerConfiguration) {
+    init(_ config: MingTransformerConfiguration, rotaryCache: MingRotaryCache = MingRotaryCache()) {
         norm1 = RMSNorm(dimensions: config.hiddenSize, eps: 1e-6)
         norm2 = RMSNorm(dimensions: config.hiddenSize, eps: 1e-6)
-        attn = MingAttention(config.hiddenSize, heads: config.numHeads)
+        attn = MingAttention(config.hiddenSize, heads: config.numHeads, rotaryCache: rotaryCache)
         mlp = MingFeedForward(config.hiddenSize, ratio: config.mlpRatio)
     }
     func callAsFunction(_ x: MLXArray, mask: MLXArray? = nil) -> MLXArray {
@@ -106,36 +124,57 @@ final class MingConditionEmbedder: Module {
 
 /// Ming's noncausal conditional speech transformer. Inputs use [batch, frames, channels].
 public final class MingDiT: Module {
+    struct PreparedGuidance {
+        let condition: MLXArray
+        let history: MLXArray
+    }
+
     @ModuleInfo(key: "t_embedder") var time: MingTimestepEmbedder
     @ModuleInfo(key: "x_embedder") var input: Linear
     @ModuleInfo(key: "c_embedder") var condition: MingConditionEmbedder
     let blocks: [MingDiTBlock]
+    let rotaryCache: MingRotaryCache
     @ModuleInfo(key: "final_layer") var final: MingFinalLayer
     public var dtype: DType { (input as? QuantizedLinear)?.scales.dtype ?? input.weight.dtype }
     public init(latentDim: Int, conditionDim: Int, config: MingTransformerConfiguration) {
         _time.wrappedValue = MingTimestepEmbedder(config.hiddenSize)
         _input.wrappedValue = Linear(latentDim, config.hiddenSize)
         _condition.wrappedValue = MingConditionEmbedder(conditionDim, hidden: config.hiddenSize)
-        blocks = (0..<config.depth).map { _ in MingDiTBlock(config) }
+        let cache = MingRotaryCache()
+        rotaryCache = cache
+        blocks = (0..<config.depth).map { _ in MingDiTBlock(config, rotaryCache: cache) }
         _final.wrappedValue = MingFinalLayer(config.hiddenSize, output: latentDim)
     }
-    public func callAsFunction(_ x: MLXArray, time t: MLXArray, condition c: MLXArray,
-                               history: MLXArray, mask: MLXArray? = nil) -> MLXArray {
-        let embedded = condition(c) + time(t)[0..., .newAxis, 0...]
-        var full = concatenated([embedded, input(history), input(x)], axis: 1)
+    private func evaluate(_ x: MLXArray, time t: MLXArray, condition: MLXArray,
+                          history: MLXArray, conditionLength: Int, mask: MLXArray?) -> MLXArray {
+        let embedded = condition + time(t)[0..., .newAxis, 0...]
+        var full = concatenated([embedded, history, input(x)], axis: 1)
         var fullMask: MLXArray?
         if let mask {
-            fullMask = concatenated([repeated(mask[0..., ..<1], count: history.dim(1) + c.dim(1), axis: 1), mask], axis: 1)
+            fullMask = concatenated([repeated(mask[0..., ..<1], count: history.dim(1) + conditionLength, axis: 1), mask], axis: 1)
         }
         for block in blocks { full = block(full, mask: fullMask) }
         return final(full)
     }
+    public func callAsFunction(_ x: MLXArray, time t: MLXArray, condition c: MLXArray,
+                               history: MLXArray, mask: MLXArray? = nil) -> MLXArray {
+        evaluate(x, time: t, condition: condition(c), history: input(history),
+                 conditionLength: c.dim(1), mask: mask)
+    }
+    func prepareGuidance(condition: MLXArray, history: MLXArray) -> PreparedGuidance {
+        PreparedGuidance(
+            condition: self.condition(concatenated([condition, MLXArray.zeros(like: condition)], axis: 0)),
+            history: input(concatenated([history, history], axis: 0)))
+    }
     public func guided(_ x: MLXArray, time: MLXArray, condition: MLXArray,
                        history: MLXArray, patchSize: Int) -> (MLXArray, MLXArray) {
-        let output = self(concatenated([x, x], axis: 0),
+        guided(x, time: time, prepared: prepareGuidance(condition: condition, history: history), patchSize: patchSize)
+    }
+    func guided(_ x: MLXArray, time: MLXArray,
+                prepared: PreparedGuidance, patchSize: Int) -> (MLXArray, MLXArray) {
+        let output = evaluate(concatenated([x, x], axis: 0),
             time: time.ndim == 0 ? MLXArray.ones([x.dim(0) * 2], dtype: x.dtype) * time : time,
-            condition: concatenated([condition, MLXArray.zeros(like: condition)], axis: 0),
-            history: concatenated([history, history], axis: 0))
+            condition: prepared.condition, history: prepared.history, conditionLength: 1, mask: nil)
         let parts = output[0..., (output.dim(1) - patchSize)..., 0...].split(parts: 2, axis: 0)
         return (parts[0], parts[1])
     }
@@ -191,8 +230,9 @@ public final class MingFlowLoss: Module {
         let allNoise = sdeNoise ?? (ming3 ? MLXRandom.normal([steps] + state.shape, dtype: dtype) : nil)
         var times = mingFlowTimesteps(steps, dtype: dtype)
         times = times - (cos(Float.pi / 2 * times) - 1 + times)
+        let prepared = cfm.model.prepareGuidance(condition: condition, history: history)
         for i in 0..<steps {
-            let (pred, null) = cfm.model.guided(state, time: times[i], condition: condition, history: history, patchSize: patchSize)
+            let (pred, null) = cfm.model.guided(state, time: times[i], prepared: prepared, patchSize: patchSize)
             let derivative = (pred + (pred - null) * cfg).asType(dtype)
             let dt = times[i + 1] - times[i]
             state = state + dt * derivative

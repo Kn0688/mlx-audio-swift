@@ -48,6 +48,34 @@ struct MingDenseTests {
         #expect(max(abs(a - b)).item(Float.self) > 1e-5)
         #expect(mingFlowTimesteps(5).asArray(Float.self) == [0, 0.0625, 0.125, 0.25, 0.5, 1])
     }
+    @Test func preparedGuidanceMatchesDirectDiT() {
+        let config = MingTransformerConfiguration(hiddenSize: 8, depth: 1, numHeads: 2)
+        let dit = MingDiT(latentDim: 4, conditionDim: 8, config: config)
+        let condition = sin(MLXArray(0..<8).asType(.float32)).reshaped(1, 1, 8)
+        let history = cos(MLXArray(0..<4).asType(.float32)).reshaped(1, 1, 4)
+        let state = MLXArray.ones([1, 1, 4]) * 0.1
+        let time = MLXArray(Float(0.25))
+        let direct = dit.guided(state, time: time, condition: condition, history: history, patchSize: 1)
+        let prepared = dit.prepareGuidance(condition: condition, history: history)
+        let reused = dit.guided(state, time: time, prepared: prepared, patchSize: 1)
+        #expect(prepared.condition.shape == [2, 1, 8])
+        #expect(prepared.history.shape == [2, 1, 8])
+        #expect(max(abs(direct.0 - reused.0)).item(Float.self) < 1e-6)
+        #expect(max(abs(direct.1 - reused.1)).item(Float.self) < 1e-6)
+        let changed = dit.prepareGuidance(condition: condition * 2, history: history)
+        #expect(max(abs(prepared.condition - changed.condition)).item(Float.self) > 1e-5)
+    }
+    @Test func rotaryCacheReusesOnlyMatchingShape() {
+        let cache = MingRotaryCache()
+        let first = cache.table(headDim: 4, sequenceLength: 3)
+        let repeated = cache.table(headDim: 4, sequenceLength: 3)
+        #expect(cache.count == 1)
+        #expect(max(abs(first.0 - repeated.0)).item(Float.self) == 0)
+        _ = cache.table(headDim: 4, sequenceLength: 5)
+        #expect(cache.count == 2)
+        _ = cache.table(headDim: 8, sequenceLength: 5)
+        #expect(cache.count == 3)
+    }
     @Test func aggregatorQuantizedRoundTrip() throws {
         let config = MingTransformerConfiguration(hiddenSize: 64, depth: 1, numHeads: 4)
         let first = MingLatentAggregator(latentDim: 64, outputDim: 64, config: config)
