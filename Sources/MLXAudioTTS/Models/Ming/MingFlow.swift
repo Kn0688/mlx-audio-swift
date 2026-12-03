@@ -198,7 +198,6 @@ public final class MingFlowLoss: Module {
             state = state + dt * derivative
             let perturbation = allNoise?[i] ?? MLXRandom.normal(state.shape, dtype: dtype)
             state = state + sigma * sqrt(temperature) * sqrt(abs(dt)) * perturbation
-            eval(state)
         }
         return state
     }

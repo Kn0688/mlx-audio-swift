@@ -40,6 +40,9 @@ struct MingDenseTests {
                             noise: noise, sdeNoise: MLXArray.zeros([2, 1, 1, 4]))
         let b = flow.sample(condition, history: history, patchSize: 1, steps: 2, cfg: 2,
                             noise: noise, sdeNoise: MLXArray.zeros([2, 1, 1, 4]))
+        let repeatedA = flow.sample(condition, history: history, patchSize: 1, steps: 2, cfg: 0,
+                            noise: noise, sdeNoise: MLXArray.zeros([2, 1, 1, 4]))
+        #expect(max(abs(a - repeatedA)).item(Float.self) < 1e-6)
         #expect(a.shape == [1, 1, 4])
         #expect(all(isFinite(a)).item(Bool.self))
         #expect(max(abs(a - b)).item(Float.self) > 1e-5)
