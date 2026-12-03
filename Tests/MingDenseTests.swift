@@ -24,6 +24,13 @@ struct MingDenseTests {
         #expect(!MingText.isStyle(caption))
         #expect(MingText.isStyle(MingText.instruction(style: "warm")))
     }
+    @Test func benchmarkSeedAndFlowStepsAreExplicit() {
+        let parameters = GenerateParameters(maxTokens: 60, temperature: 0, seed: 42)
+        #expect(parameters.seed == 42)
+        var options = MingSpeechOptions()
+        options.flowSteps = 7
+        #expect(options.flowSteps == 7)
+    }
     @Test func nonstandardGuidanceAndFixedNoise() {
         let config = MingTransformerConfiguration(hiddenSize: 8, depth: 1, numHeads: 2)
         let flow = MingFlowLoss(latentDim: 4, conditionDim: 8, config: config, ming3: true)

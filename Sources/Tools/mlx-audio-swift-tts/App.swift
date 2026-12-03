@@ -56,7 +56,9 @@ enum App {
                 timestamps: args.timestamps,
                 benchmark: args.benchmark,
                 rawIPA: args.rawIPA,
-                language: args.language
+                language: args.language,
+                seed: args.seed,
+                flowSteps: args.flowSteps
             )
         } catch {
             fputs("Error: \(error)\n", stderr)
@@ -79,6 +81,8 @@ enum App {
         benchmark: Bool,
         rawIPA: Bool = false,
         language: String? = nil,
+        seed: UInt64? = nil,
+        flowSteps: Int? = nil,
         hfToken: String? = nil
     ) async throws {
         Memory.cacheLimit = 256 * 1024 * 1024
@@ -121,6 +125,12 @@ enum App {
         }
         if let topP {
             generationParameters.topP = topP
+        }
+        if let seed {
+            generationParameters.seed = seed
+        }
+        if let model = loadedModel as? MingDenseModel, let flowSteps {
+            model.options.flowSteps = flowSteps
         }
 
         let audioFrames: PCMFrames
@@ -430,6 +440,8 @@ struct CLI {
     let benchmark: Bool
     let rawIPA: Bool
     let language: String?
+    let seed: UInt64?
+    let flowSteps: Int?
 
     static func parse() throws -> CLI {
         var text: String?
@@ -445,6 +457,8 @@ struct CLI {
         var benchmark = false
         var rawIPA = false
         var language: String? = nil
+        var seed: UInt64? = nil
+        var flowSteps: Int? = nil
 
         var it = CommandLine.arguments.dropFirst().makeIterator()
         while let arg = it.next() {
@@ -479,6 +493,14 @@ struct CLI {
                 guard let v = it.next() else { throw CLIError.missingValue(arg) }
                 guard let value = Float(v) else { throw CLIError.invalidValue(arg, v) }
                 topP = value
+            case "--seed":
+                guard let v = it.next() else { throw CLIError.missingValue(arg) }
+                guard let value = UInt64(v) else { throw CLIError.invalidValue(arg, v) }
+                seed = value
+            case "--flow-steps":
+                guard let v = it.next() else { throw CLIError.missingValue(arg) }
+                guard let value = Int(v), value > 0 else { throw CLIError.invalidValue(arg, v) }
+                flowSteps = value
             case "--timestamps":
                 timestamps = true
             case "--benchmark":
@@ -517,7 +539,9 @@ struct CLI {
             timestamps: timestamps,
             benchmark: benchmark,
             rawIPA: rawIPA,
-            language: language
+            language: language,
+            seed: seed,
+            flowSteps: flowSteps
         )
     }
 
@@ -537,6 +561,8 @@ struct CLI {
               --max_tokens <int>       Maximum number of tokens to generate (overrides model default)
               --temperature <float>    Sampling temperature (overrides model default)
               --top_p <float>          Top-p sampling (overrides model default)
+              --seed <int>             Random seed for reproducible generation
+              --flow-steps <int>       Ming flow solver steps (default: model setting)
               --timestamps             Emit word timestamps using mlx-community/Qwen3-ForcedAligner-0.6B-4bit
               --benchmark              Run streaming benchmark and log TTFB/RTF metrics
               --raw-ipa                Skip text processing, pass IPA phonemes directly

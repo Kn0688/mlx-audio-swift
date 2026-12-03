@@ -163,8 +163,9 @@ public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sen
         if !configuration.isMing3 || controls.rawText { fragments = [text] }
         else if MingText.isStyle(controls.instruction) { fragments = [MingText.addPeriod(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))] }
         else { fragments = MingText.fragments(MingText.addPeriod(text), maxLength: controls.fragmentLength) }
+        let profiling = ProcessInfo.processInfo.environment["MING_TIMING"] == "1"
         var parts: [MLXArray] = []
-        for fragment in fragments {
+        for (fragmentIndex, fragment) in fragments.enumerated() {
             try Task.checkCancellation()
             var (_, embedded) = try prepareInput(prompt: prompt, text: fragment, instruction: controls.instruction,
                 promptLatent: promptLatent, promptText: refText, speaker: speaker)
@@ -179,24 +180,39 @@ public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sen
                     promptLatent[0..., (promptLatent.dim(1) - length)..., 0...].asType(dtype)], axis: 1)
             }
             var patches: [MLXArray] = []
+            var llmSeconds: TimeInterval = 0
+            var flowSeconds: TimeInterval = 0
             for step in 0..<budget {
                 try Task.checkCancellation()
+                let llmStarted = CFAbsoluteTimeGetCurrent()
                 let hidden = languageModel.model(inputEmbeddings: embedded, cache: cache)
                 let condition = hidden[0..., (hidden.dim(1) - 1)..., 0...]
+                if profiling { eval(condition) }
+                llmSeconds += CFAbsoluteTimeGetCurrent() - llmStarted
+                let flowStarted = CFAbsoluteTimeGetCurrent()
                 let sampled = flow.sample(condition, history: history, patchSize: configuration.flow.patchSize,
                     steps: controls.flowSteps, cfg: controls.cfgScale, sigma: controls.sigma, temperature: parameters.temperature)
                 let stop = softmax(stopHead(condition), axis: -1)[0, 0, 1]
                 eval(sampled, stop)
+                flowSeconds += CFAbsoluteTimeGetCurrent() - flowStarted
                 patches.append(sampled)
                 if step > 3 && stop.item(Float.self) > 0.5 { break }
                 embedded = aggregator(sampled)
                 history = concatenated([history[0..., configuration.flow.patchSize..., 0...], sampled], axis: 1)
             }
+            let vaeStarted = CFAbsoluteTimeGetCurrent()
             var part = audio.decode(concatenated(patches, axis: 1))[0]
             if configuration.isMing3 && controls.trimSilence { part = trim(part) }
             eval(part)
+            let vaeSeconds = CFAbsoluteTimeGetCurrent() - vaeStarted
             guard part.size > 0, all(isFinite(part)).item(Bool.self) else {
                 throw AudioGenerationError.audioDecodingFailed("Ming produced empty or non-finite audio")
+            }
+            if profiling {
+                let line = String(format: "MING_TIMING {\"fragment\":%d,\"patches\":%d,\"llm_seconds\":%.6f,\"flow_seconds\":%.6f,\"vae_seconds\":%.6f,\"audio_seconds\":%.6f,\"peak_memory_gb\":%.6f}",
+                    fragmentIndex, patches.count, llmSeconds, flowSeconds, vaeSeconds,
+                    Double(part.size) / Double(sampleRate), Double(Memory.peakMemory) / 1e9)
+                print(line)
             }
             if let emit {
                 // Disconnect the stream chunk from the decoder graph before transferring it.
