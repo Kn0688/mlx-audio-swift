@@ -75,6 +75,8 @@ let package = Package(
             dependencies: [
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+                .product(name: "MLXLLM", package: "mlx-swift-lm"),
                 .product(name: "HuggingFace", package: "swift-huggingface")
             ],
             path: "Sources/MLXAudioCore",
@@ -125,6 +127,7 @@ let package = Package(
                 "Models/FishSpeech/README.md",
                 "Models/Llama/README.md",
                 "Models/Marvis/README.md",
+                "Models/Ming/README.md",
                 "Models/PocketTTS/README.md",
                 "Models/Qwen3/README.md",
                 "Models/Qwen3TTS/README.md",

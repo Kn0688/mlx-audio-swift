@@ -102,6 +102,15 @@ public enum TTS {
         }
 
         switch resolvedType {
+        case "dense", "ming_dense":
+            return try await load(
+                source,
+                modelType: resolvedType,
+                pretrained: { try await MingDenseModel.fromPretrained($0, cache: $1) },
+                local: { modelDir, _ in try await MingDenseModel.fromModelDirectory(modelDir) }
+            )
+        case "bailingmm", "ming_omni_tts":
+            throw TTSModelError.unsupportedModelType("Ming Bailing MoE backbone; this loader supports the dense Qwen2.5 variants only")
         case "moss_tts_nano":
             return try await load(
                 source,
@@ -272,6 +281,9 @@ public enum TTS {
 
     private static func inferModelType(from modelRepo: String) -> String? {
         let lower = modelRepo.lowercased()
+        if lower.contains("ming"), lower.contains("tts"), lower.contains("0.5b") {
+            return "dense"
+        }
         // Repo names are hyphenated (e.g. "Irodori-TTS-600M-…"); match the bare name.
         if lower.contains("irodori") {
             return "irodori_tts"
