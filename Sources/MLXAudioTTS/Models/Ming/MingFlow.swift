@@ -33,17 +33,41 @@ final class MingRotaryCache: @unchecked Sendable {
         let headDim: Int
         let sequenceLength: Int
     }
+    /// Bound each model's shared Q/K tables while retaining the common generation shapes.
+    static let capacity = 8
+    private let lock = NSLock()
     private var tables: [Key: (MLXArray, MLXArray)] = [:]
-    var count: Int { tables.count }
+    private var leastRecentlyUsed: [Key] = []
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return tables.count
+    }
+
+    func hasTable(headDim: Int, sequenceLength: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return tables[Key(headDim: headDim, sequenceLength: sequenceLength)] != nil
+    }
 
     func table(headDim: Int, sequenceLength: Int) -> (MLXArray, MLXArray) {
+        lock.lock()
+        defer { lock.unlock() }
         let key = Key(headDim: headDim, sequenceLength: sequenceLength)
-        if let cached = tables[key] { return cached }
+        if let cached = tables[key] {
+            leastRecentlyUsed.removeAll { $0 == key }
+            leastRecentlyUsed.append(key)
+            return cached
+        }
         let powers = MLXArray(stride(from: 0, to: headDim, by: 2)).asType(.float32) / Float(headDim)
         let frequencies = 1 / pow(MLXArray(Float(10000)), powers)
         let phase = MLXArray(0..<sequenceLength).asType(.float32)[0..., .newAxis] * frequencies[.newAxis]
         let table = (cos(phase)[.newAxis, .newAxis], sin(phase)[.newAxis, .newAxis])
+        if leastRecentlyUsed.count == Self.capacity {
+            tables[leastRecentlyUsed.removeFirst()] = nil
+        }
         tables[key] = table
+        leastRecentlyUsed.append(key)
         return table
     }
 }
@@ -221,7 +245,7 @@ public final class MingFlowLoss: Module {
     }
     public func sample(_ condition: MLXArray, history: MLXArray, patchSize: Int,
                        steps: Int = 10, cfg: Float = 2, sigma: Float = 0.25, temperature: Float = 0,
-                       noise: MLXArray? = nil, sdeNoise: MLXArray? = nil) -> MLXArray {
+                       noise: MLXArray? = nil, sdeNoise: MLXArray? = nil) throws -> MLXArray {
         let dtype: DType = ming3 ? condition.dtype : .float32
         var state = noise ?? (ming3
             ? MLXRandom.normal([condition.dim(0), patchSize, latentDim], dtype: dtype)
@@ -232,6 +256,7 @@ public final class MingFlowLoss: Module {
         times = times - (cos(Float.pi / 2 * times) - 1 + times)
         let prepared = cfm.model.prepareGuidance(condition: condition, history: history)
         for i in 0..<steps {
+            try Task.checkCancellation()
             let (pred, null) = cfm.model.guided(state, time: times[i], prepared: prepared, patchSize: patchSize)
             let derivative = (pred + (pred - null) * cfg).asType(dtype)
             let dt = times[i + 1] - times[i]

@@ -4,8 +4,8 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 
-class Qwen2Attention: Module {
-    let args: Qwen2Configuration
+class MingQwen2Attention: Module {
+    let args: MingQwen2Configuration
     let scale: Float
 
     @ModuleInfo(key: "q_proj") var wq: Linear
@@ -15,7 +15,7 @@ class Qwen2Attention: Module {
 
     let rope: RoPE
 
-    public init(_ args: Qwen2Configuration) {
+    public init(_ args: MingQwen2Configuration) {
         self.args = args
 
         let dim = args.hiddenSize
@@ -81,7 +81,7 @@ class Qwen2Attention: Module {
     }
 }
 
-class Qwen2MLP: Module, UnaryLayer {
+class MingQwen2MLP: Module, UnaryLayer {
     @ModuleInfo(key: "gate_proj") var gate: Linear
     @ModuleInfo(key: "down_proj") var down: Linear
     @ModuleInfo(key: "up_proj") var up: Linear
@@ -97,16 +97,16 @@ class Qwen2MLP: Module, UnaryLayer {
     }
 }
 
-class Qwen2TransformerBlock: Module {
-    @ModuleInfo(key: "self_attn") var attention: Qwen2Attention
-    let mlp: Qwen2MLP
+class MingQwen2TransformerBlock: Module {
+    @ModuleInfo(key: "self_attn") var attention: MingQwen2Attention
+    let mlp: MingQwen2MLP
 
     @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
 
-    public init(_ args: Qwen2Configuration) {
-        _attention.wrappedValue = Qwen2Attention(args)
-        self.mlp = Qwen2MLP(dimensions: args.hiddenSize, hiddenDimensions: args.intermediateSize)
+    public init(_ args: MingQwen2Configuration) {
+        _attention.wrappedValue = MingQwen2Attention(args)
+        self.mlp = MingQwen2MLP(dimensions: args.hiddenSize, hiddenDimensions: args.intermediateSize)
         _inputLayerNorm.wrappedValue = RMSNorm(
             dimensions: args.hiddenSize, eps: args.rmsNormEps)
         _postAttentionLayerNorm.wrappedValue = RMSNorm(
@@ -124,16 +124,16 @@ class Qwen2TransformerBlock: Module {
     }
 }
 
-public class Qwen2ModelInner: Module {
+public class MingQwen2ModelInner: Module {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding?
 
-    fileprivate let layers: [Qwen2TransformerBlock]
+    fileprivate let layers: [MingQwen2TransformerBlock]
     let norm: RMSNorm?
     private let slidingWindow: Int?
     private let slidingLayerStart: Int
 
     public init(
-        _ args: Qwen2Configuration, includeEmbedding: Bool = true, includeNorm: Bool = true,
+        _ args: MingQwen2Configuration, includeEmbedding: Bool = true, includeNorm: Bool = true,
         slidingWindow: Int? = nil, slidingLayerStart: Int = 0
     ) {
         self.slidingWindow = slidingWindow
@@ -147,7 +147,7 @@ public class Qwen2ModelInner: Module {
 
         self.layers = (0 ..< args.hiddenLayers)
             .map { _ in
-                Qwen2TransformerBlock(args)
+                MingQwen2TransformerBlock(args)
             }
         self.norm = includeNorm ? RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps) : nil
     }
@@ -200,20 +200,20 @@ public class Qwen2ModelInner: Module {
     }
 }
 
-public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider {
+public class MingQwen2Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
 
-    public let model: Qwen2ModelInner
-    let configuration: Qwen2Configuration
+    public let model: MingQwen2ModelInner
+    let configuration: MingQwen2Configuration
 
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
 
-    public init(_ args: Qwen2Configuration) {
+    public init(_ args: MingQwen2Configuration) {
         self.configuration = args
         self.vocabularySize = args.vocabularySize
         self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
-        self.model = Qwen2ModelInner(args)
+        self.model = MingQwen2ModelInner(args)
 
         if !args.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabularySize, bias: false)
@@ -258,7 +258,7 @@ public class Qwen2Model: Module, LLMModel, KVCacheDimensionProvider {
     }
 }
 
-public struct Qwen2Configuration: Codable, Sendable {
+public struct MingQwen2Configuration: Codable, Sendable {
     public var hiddenSize: Int
     public var hiddenLayers: Int
     public var intermediateSize: Int
@@ -306,32 +306,32 @@ public struct Qwen2Configuration: Codable, Sendable {
 
     public init(from decoder: Decoder) throws {
         // custom implementation to handle optional keys with required values
-        let container: KeyedDecodingContainer<Qwen2Configuration.CodingKeys> =
+        let container: KeyedDecodingContainer<MingQwen2Configuration.CodingKeys> =
             try decoder.container(
-                keyedBy: Qwen2Configuration.CodingKeys.self)
+                keyedBy: MingQwen2Configuration.CodingKeys.self)
 
         self.hiddenSize = try container.decode(
-            Int.self, forKey: Qwen2Configuration.CodingKeys.hiddenSize)
+            Int.self, forKey: MingQwen2Configuration.CodingKeys.hiddenSize)
         self.hiddenLayers = try container.decode(
-            Int.self, forKey: Qwen2Configuration.CodingKeys.hiddenLayers)
+            Int.self, forKey: MingQwen2Configuration.CodingKeys.hiddenLayers)
         self.intermediateSize = try container.decode(
-            Int.self, forKey: Qwen2Configuration.CodingKeys.intermediateSize)
+            Int.self, forKey: MingQwen2Configuration.CodingKeys.intermediateSize)
         self.attentionHeads = try container.decode(
-            Int.self, forKey: Qwen2Configuration.CodingKeys.attentionHeads)
+            Int.self, forKey: MingQwen2Configuration.CodingKeys.attentionHeads)
         self.rmsNormEps = try container.decode(
-            Float.self, forKey: Qwen2Configuration.CodingKeys.rmsNormEps)
+            Float.self, forKey: MingQwen2Configuration.CodingKeys.rmsNormEps)
         self.vocabularySize = try container.decode(
-            Int.self, forKey: Qwen2Configuration.CodingKeys.vocabularySize)
-        self.kvHeads = try container.decode(Int.self, forKey: Qwen2Configuration.CodingKeys.kvHeads)
+            Int.self, forKey: MingQwen2Configuration.CodingKeys.vocabularySize)
+        self.kvHeads = try container.decode(Int.self, forKey: MingQwen2Configuration.CodingKeys.kvHeads)
         self.ropeTheta =
             try container.decodeIfPresent(
-                Float.self, forKey: Qwen2Configuration.CodingKeys.ropeTheta)
+                Float.self, forKey: MingQwen2Configuration.CodingKeys.ropeTheta)
             ?? 1_000_000
         self.ropeTraditional =
             try container.decodeIfPresent(
-                Bool.self, forKey: Qwen2Configuration.CodingKeys.ropeTraditional) ?? false
+                Bool.self, forKey: MingQwen2Configuration.CodingKeys.ropeTraditional) ?? false
         self.ropeScaling = try container.decodeIfPresent(
-            [String: StringOrNumber].self, forKey: Qwen2Configuration.CodingKeys.ropeScaling)
+            [String: StringOrNumber].self, forKey: MingQwen2Configuration.CodingKeys.ropeScaling)
         self.tieWordEmbeddings =
             try container.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
     }
@@ -339,7 +339,7 @@ public struct Qwen2Configuration: Codable, Sendable {
 
 // MARK: - LoRA
 
-extension Qwen2Model: LoRAModel {
+extension MingQwen2Model: LoRAModel {
     public var loraLayers: [Module] {
         model.layers
     }

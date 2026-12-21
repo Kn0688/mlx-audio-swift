@@ -20,7 +20,7 @@ let audio = try await model.generate(
     generationParameters: GenerateParameters(temperature: 0, seed: 42))
 ```
 
-Reference audio must be mono at the model's 44.1 kHz sample rate. Supplying its transcript also conditions synthesis on its acoustic history. Model instances require serialized use; create a fresh reference tensor for every generation call.
+Reference audio must be mono at the model's 44.1 kHz sample rate. Speaker extraction requires at least 2960 samples after resampling to 16 kHz (185 ms). Supplying its transcript also conditions synthesis on its acoustic history. Generation operations are serialized across Ming model instances to protect captured options and the process-global random generator. Create a fresh reference tensor for every generation call.
 
 ```swift
 let model = try await MingDenseModel.fromPretrained(
@@ -51,4 +51,4 @@ When loading a local legacy Omni folder, pass a native CAMPPlus safetensors file
 
 Ming-3.0 weights use the [MIT license](https://huggingface.co/mlx-community/Ming-3.0-tts-0.5B-bf16/blob/main/LICENSE). Legacy Omni weights use [Apache 2.0](https://huggingface.co/inclusionAI/Ming-omni-tts-0.5B). See the [Ming-3.0 project](https://github.com/inclusionAI/Ming-3.0-tts), [Ming project](https://github.com/inclusionAI/Ming) and [CAMPPlus project](https://github.com/modelscope/3D-Speaker) for attribution and voice guidance. The legacy speaker component uses Apache 2.0 and is supplied by [StepAudio2](https://huggingface.co/mlx-community/Step-Audio-2-token2wav).
 
-The 16.8B Bailing MoE model uses the separate [Ming Omni model](../MingOmni/README.md).
+The 16.8B Bailing MoE model uses the separate [Ming Omni model](https://github.com/Blaizzy/mlx-audio-swift/blob/main/Sources/MLXAudioTTS/Models/MingOmni/README.md).

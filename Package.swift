@@ -315,7 +315,9 @@ let package = Package(
                 "MLXAudioLID",
                 "mlx-audio-swift-lid",
                 "MLXAudioG2P",
-                "MLXAudioPunct"
+                "MLXAudioPunct",
+                .product(name: "MLXLLM", package: "mlx-swift-lm"),
+                .product(name: "Transformers", package: "swift-transformers")
             ],
             path: "Tests",
             resources: [

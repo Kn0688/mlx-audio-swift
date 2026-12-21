@@ -115,9 +115,14 @@ public final class MingCAMPPlus: Module {
         let variance = h.variance(axis: 1) * Float(count) / Float(count - 1)
         return dense(concatenated([h.mean(axis: 1), sqrt(maximum(variance, 0))], axis: -1))
     }
+    /// Seventeen 400-sample frames at a 160-sample hop are required by the downsampling stack.
+    public static let minimumSampleCount = 2960
+
     /// Ming's no-dither Povey filterbank frontend, with no waveform amplitude scaling.
-    public static func features(_ audio16k: MLXArray) -> MLXArray {
-        precondition(audio16k.ndim == 1 && audio16k.size >= 720)
+    public static func features(_ audio16k: MLXArray) throws -> MLXArray {
+        guard audio16k.ndim == 1, audio16k.size >= minimumSampleCount else {
+            throw AudioGenerationError.invalidInput("Ming reference audio must contain at least 2960 samples at 16 kHz (17 feature frames)")
+        }
         let count = 1 + (audio16k.size - 400) / 160
         let frames = asStrided(audio16k.asType(.float32), [count, 400], strides: [160, 1])
         let centered = frames - frames.mean(axis: 1, keepDims: true)

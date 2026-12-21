@@ -25,15 +25,29 @@ public struct MingSpeechOptions: Sendable {
 /// Qwen2.5 dense Ming speech synthesis with native latent and speaker conditioning.
 public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sendable {
     public let configuration: MingDenseConfiguration
-    @ModuleInfo(key: "model") var languageModel: Qwen2Model
+    @ModuleInfo(key: "model") var languageModel: MingQwen2Model
     public let audio: MingAudioVAE
     @ModuleInfo(key: "linear_proj_audio") public var aggregator: MingLatentAggregator
     @ModuleInfo(key: "flowloss") public var flow: MingFlowLoss
     @ModuleInfo(key: "stop_head") var stopHead: Linear
     @ModuleInfo(key: "spk_head") var speakerHead: Linear
-    private var tokenizer: Tokenizers.Tokenizer?
+    var tokenizer: Tokenizers.Tokenizer?
     private var speakerEncoder: MingCAMPPlus?
-    public var options = MingSpeechOptions()
+    /// Shared because MLXRandom is process-global; recursive so run can capture options under its lock.
+    private static let generationLock = NSRecursiveLock()
+    private var storedOptions = MingSpeechOptions()
+    public var options: MingSpeechOptions {
+        get {
+            Self.generationLock.lock()
+            defer { Self.generationLock.unlock() }
+            return storedOptions
+        }
+        set {
+            Self.generationLock.lock()
+            defer { Self.generationLock.unlock() }
+            storedOptions = newValue
+        }
+    }
     public var sampleRate: Int { configuration.audio.sampleRate }
     public var defaultGenerationParameters: GenerateParameters {
         GenerateParameters(maxTokens: configuration.isMing3 ? 1000 : 200, temperature: 0)
@@ -41,7 +55,7 @@ public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sen
     public init(_ configuration: MingDenseConfiguration) {
         self.configuration = configuration
         let dim = configuration.text.hiddenSize, latent = configuration.audio.encoder.latentDim
-        _languageModel.wrappedValue = Qwen2Model(configuration.text)
+        _languageModel.wrappedValue = MingQwen2Model(configuration.text)
         audio = MingAudioVAE(configuration.audio)
         _aggregator.wrappedValue = MingLatentAggregator(latentDim: latent, outputDim: dim, config: configuration.aggregator)
         _flow.wrappedValue = MingFlowLoss(latentDim: latent, conditionDim: dim, config: configuration.flow, ming3: configuration.isMing3)
@@ -129,7 +143,7 @@ public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sen
                 throw AudioGenerationError.modelNotInitialized("CAMPPlus speaker weights are missing. Load with fromPretrained or supply speakerWeightsURL when loading a local model.")
             }
             let resampled = try resampleAudio(reference.asArray(Float.self), from: sampleRate, to: 16000)
-            embedding = speakerEncoder(MingCAMPPlus.features(MLXArray(resampled))[.newAxis])
+            embedding = try speakerEncoder(MingCAMPPlus.features(MLXArray(resampled))[.newAxis])
         }
         return embedding.map { speakerHead($0.asType(.float32))[0] }
     }
@@ -143,6 +157,9 @@ public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sen
     }
     private func run(text: String, voice: String?, refAudio: MLXArray?, refText: String?, language: String?,
                      parameters: GenerateParameters, emit: ((MLXArray) throws -> Void)? = nil) throws -> MLXArray {
+        Self.generationLock.lock()
+        defer { Self.generationLock.unlock() }
+        try Task.checkCancellation()
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AudioGenerationError.invalidInput("Ming text is empty") }
         var controls = options
         if configuration.isMing3, let voice, refAudio == nil, MingText.isVoice(voice) {
@@ -190,7 +207,7 @@ public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sen
                 if profiling { eval(condition) }
                 llmSeconds += CFAbsoluteTimeGetCurrent() - llmStarted
                 let flowStarted = CFAbsoluteTimeGetCurrent()
-                let sampled = flow.sample(condition, history: history, patchSize: configuration.flow.patchSize,
+                let sampled = try flow.sample(condition, history: history, patchSize: configuration.flow.patchSize,
                     steps: controls.flowSteps, cfg: controls.cfgScale, sigma: controls.sigma, temperature: parameters.temperature)
                 let stop = softmax(stopHead(condition), axis: -1)[0, 0, 1]
                 eval(sampled, stop)
@@ -201,7 +218,7 @@ public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sen
                 history = concatenated([history[0..., configuration.flow.patchSize..., 0...], sampled], axis: 1)
             }
             let vaeStarted = CFAbsoluteTimeGetCurrent()
-            var part = audio.decode(concatenated(patches, axis: 1))[0]
+            var part = try audio.decode(concatenated(patches, axis: 1))[0]
             if configuration.isMing3 && controls.trimSilence { part = trim(part) }
             eval(part)
             let vaeSeconds = CFAbsoluteTimeGetCurrent() - vaeStarted

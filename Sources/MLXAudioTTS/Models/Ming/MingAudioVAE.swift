@@ -20,7 +20,7 @@ public final class MingISTFTHead: Module {
         _out.wrappedValue = Linear(dim, nFFT + 2)
         istft = MingISTFTWindow(nFFT)
     }
-    public func callAsFunction(_ x: MLXArray) -> MLXArray {
+    public func callAsFunction(_ x: MLXArray) throws -> MLXArray {
         let projected = out(x).asType(.float32)
         let half = nFFT / 2 + 1
         let magnitude = minimum(exp(projected[0..., 0..., ..<half]), 100)
@@ -33,9 +33,11 @@ public final class MingISTFTHead: Module {
         let pad = (nFFT - hop) / 2
         var result: [MLXArray] = []
         for batch in 0..<x.dim(0) {
+            try Task.checkCancellation()
             var audio = [Float](repeating: 0, count: length)
             var envelope = [Float](repeating: 0, count: length)
             for t in 0..<count {
+                try Task.checkCancellation()
                 for j in 0..<nFFT {
                     audio[t * hop + j] += values[(batch * count + t) * nFFT + j]
                     envelope[t * hop + j] += window[j] * window[j]
@@ -49,8 +51,8 @@ public final class MingISTFTHead: Module {
 }
 
 public final class MingAudioEncoder: Module {
-    public let encoder: Qwen2ModelInner
-    public let aggregator: Qwen2ModelInner?
+    public let encoder: MingQwen2ModelInner
+    public let aggregator: MingQwen2ModelInner?
     @ModuleInfo var fc1: Linear
     @ModuleInfo var fc2: Linear
     @ModuleInfo var fc3: Linear
@@ -61,7 +63,7 @@ public final class MingAudioEncoder: Module {
     public init(_ config: MingAudioBackboneConfiguration, patchSize: Int) {
         self.config = config; self.patchSize = patchSize
         let a = config.backbone
-        encoder = Qwen2ModelInner(a, slidingWindow: config.useSlidingWindow ? config.slidingWindow : nil,
+        encoder = MingQwen2ModelInner(a, slidingWindow: config.useSlidingWindow ? config.slidingWindow : nil,
                                  slidingLayerStart: config.maxWindowLayers)
         _fc1.wrappedValue = Linear(config.inputDim, a.hiddenSize, bias: false)
         _fc2.wrappedValue = Linear(a.hiddenSize, a.hiddenSize)
@@ -69,7 +71,7 @@ public final class MingAudioEncoder: Module {
         norm = LayerNorm(dimensions: a.hiddenSize)
         if patchSize > 0 {
             var ag = a; ag.hiddenLayers = 4
-            aggregator = Qwen2ModelInner(ag, slidingWindow: config.useSlidingWindow ? config.slidingWindow : nil,
+            aggregator = MingQwen2ModelInner(ag, slidingWindow: config.useSlidingWindow ? config.slidingWindow : nil,
                                        slidingLayerStart: config.maxWindowLayers)
             _clsEmbed.wrappedValue = MLXArray.zeros([1, 1, a.hiddenSize])
         } else { aggregator = nil }
@@ -96,13 +98,13 @@ public final class MingAudioEncoder: Module {
     }
 }
 public final class MingAudioDecoder: Module {
-    public let decoder: Qwen2ModelInner
+    public let decoder: MingQwen2ModelInner
     @ModuleInfo var fc1: Linear
     public let head: MingISTFTHead
     let patchSize: Int
     public init(_ config: MingAudioBackboneConfiguration, patchSize: Int) {
         self.patchSize = patchSize
-        decoder = Qwen2ModelInner(config.backbone, slidingWindow: config.useSlidingWindow ? config.slidingWindow : nil,
+        decoder = MingQwen2ModelInner(config.backbone, slidingWindow: config.useSlidingWindow ? config.slidingWindow : nil,
                                  slidingLayerStart: config.maxWindowLayers)
         _fc1.wrappedValue = Linear(config.latentDim, config.backbone.hiddenSize)
         head = MingISTFTHead(dim: config.backbone.hiddenSize, nFFT: config.outputDim * 4, hop: config.outputDim)
@@ -116,8 +118,8 @@ public final class MingAudioDecoder: Module {
         return take(xf, clip(left, min: 0, max: x.dim(1) - 1), axis: 1) * (1 - weight)
             + take(xf, clip(right, min: 0, max: x.dim(1) - 1), axis: 1) * weight
     }
-    public func callAsFunction(_ latent: MLXArray) -> MLXArray {
-        head(decoder(inputEmbeddings: upsample(fc1(latent))))
+    public func callAsFunction(_ latent: MLXArray) throws -> MLXArray {
+        try head(decoder(inputEmbeddings: upsample(fc1(latent))))
     }
 }
 
@@ -138,7 +140,7 @@ public final class MingAudioVAE: Module {
         let epsilon = noise ?? MLXRandom.normal([mu.dim(0), dim, mu.dim(1)], dtype: mu.dtype).transposed(0, 2, 1)
         return mu + exp(0.5 * clip(logvar, min: -30, max: 20)) * epsilon
     }
-    public func decode(_ latent: MLXArray) -> MLXArray { decoder(latent) }
+    public func decode(_ latent: MLXArray) throws -> MLXArray { try decoder(latent) }
 }
 
 /// Per-utterance state for the legacy Ming decoder. It holds one patch of interpolation lookahead.

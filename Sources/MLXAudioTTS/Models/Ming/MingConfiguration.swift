@@ -31,7 +31,7 @@ public struct MingTransformerConfiguration: Codable, Sendable {
 }
 
 public struct MingAudioBackboneConfiguration: Codable, Sendable {
-    public var backbone: Qwen2Configuration
+    public var backbone: MingQwen2Configuration
     public var inputDim: Int = 882
     public var outputDim: Int = 882
     public var hopSize: Int = 882
@@ -47,14 +47,14 @@ public struct MingAudioBackboneConfiguration: Codable, Sendable {
         case useSlidingWindow = "use_sliding_window", slidingWindow = "sliding_window"
         case maxWindowLayers = "max_window_layers"
     }
-    public init(backbone: Qwen2Configuration, inputDim: Int = 882, outputDim: Int = 882,
+    public init(backbone: MingQwen2Configuration, inputDim: Int = 882, outputDim: Int = 882,
                 hopSize: Int = 882, latentDim: Int = 64, slidingWindow: Int = 64) {
         self.backbone = backbone; self.inputDim = inputDim; self.outputDim = outputDim
         self.hopSize = hopSize; self.latentDim = latentDim; self.slidingWindow = slidingWindow
     }
     public init(from decoder: Swift.Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        backbone = try c.decode(Qwen2Configuration.self, forKey: .backbone)
+        backbone = try c.decode(MingQwen2Configuration.self, forKey: .backbone)
         inputDim = try c.decodeIfPresent(Int.self, forKey: .inputDim) ?? 882
         outputDim = try c.decodeIfPresent(Int.self, forKey: .outputDim) ?? 882
         hopSize = try c.decodeIfPresent(Int.self, forKey: .hopSize) ?? inputDim
@@ -93,7 +93,7 @@ public struct MingAudioVAEConfiguration: Codable, Sendable {
 
 public struct MingDenseConfiguration: Decodable, Sendable {
     public var modelType: String
-    public var text: Qwen2Configuration
+    public var text: MingQwen2Configuration
     public var audio: MingAudioVAEConfiguration
     public var flow: MingTransformerConfiguration
     public var aggregator: MingTransformerConfiguration
@@ -113,7 +113,7 @@ public struct MingDenseConfiguration: Decodable, Sendable {
             throw DecodingError.dataCorrupted(.init(codingPath: c.codingPath,
                 debugDescription: "Ming dense supports Qwen2.5 only; the Bailing MoE backbone is unsupported."))
         }
-        text = try Qwen2Configuration(from: raw)
+        text = try MingQwen2Configuration(from: raw)
         audio = try c.decode(MingAudioVAEConfiguration.self, forKey: .audio)
         flow = try c.decode(MingTransformerConfiguration.self, forKey: .flow)
         aggregator = try c.decode(MingTransformerConfiguration.self, forKey: .aggregator)

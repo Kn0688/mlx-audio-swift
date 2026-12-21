@@ -6,6 +6,7 @@ import MLXNN
 @testable import MLXAudioTTS
 import MLXAudioCodecs
 import MLXLMCommon
+import Tokenizers
 
 @Suite(.serialized)
 struct MingDenseTests {
@@ -31,22 +32,48 @@ struct MingDenseTests {
         options.flowSteps = 7
         #expect(options.flowSteps == 7)
     }
-    @Test func nonstandardGuidanceAndFixedNoise() {
+    @Test func nonstandardGuidanceAndFixedNoise() throws {
         let config = MingTransformerConfiguration(hiddenSize: 8, depth: 1, numHeads: 2)
         let flow = MingFlowLoss(latentDim: 4, conditionDim: 8, config: config, ming3: true)
         let condition = MLXArray.ones([1, 1, 8]), history = MLXArray.zeros([1, 1, 4])
         let noise = MLXArray.ones([1, 1, 4]) * 0.1
-        let a = flow.sample(condition, history: history, patchSize: 1, steps: 2, cfg: 0,
+        let a = try flow.sample(condition, history: history, patchSize: 1, steps: 2, cfg: 0,
                             noise: noise, sdeNoise: MLXArray.zeros([2, 1, 1, 4]))
-        let b = flow.sample(condition, history: history, patchSize: 1, steps: 2, cfg: 2,
+        let b = try flow.sample(condition, history: history, patchSize: 1, steps: 2, cfg: 2,
                             noise: noise, sdeNoise: MLXArray.zeros([2, 1, 1, 4]))
-        let repeatedA = flow.sample(condition, history: history, patchSize: 1, steps: 2, cfg: 0,
+        let repeatedA = try flow.sample(condition, history: history, patchSize: 1, steps: 2, cfg: 0,
                             noise: noise, sdeNoise: MLXArray.zeros([2, 1, 1, 4]))
         #expect(max(abs(a - repeatedA)).item(Float.self) < 1e-6)
         #expect(a.shape == [1, 1, 4])
         #expect(all(isFinite(a)).item(Bool.self))
         #expect(max(abs(a - b)).item(Float.self) > 1e-5)
         #expect(mingFlowTimesteps(5).asArray(Float.self) == [0, 0.0625, 0.125, 0.25, 0.5, 1])
+    }
+    @Test func flowSolverChecksCancellation() async throws {
+        let config = MingTransformerConfiguration(hiddenSize: 8, depth: 1, numHeads: 2)
+        let flow = MingFlowLoss(latentDim: 4, conditionDim: 8, config: config, ming3: true)
+        let task = Task {
+            _ = try flow.sample(
+                MLXArray.ones([1, 1, 8]), history: MLXArray.zeros([1, 1, 4]), patchSize: 1,
+                steps: 2, noise: MLXArray.ones([1, 1, 4]),
+                sdeNoise: MLXArray.zeros([2, 1, 1, 4]))
+        }
+        task.cancel()
+        do {
+            try await task.value
+            Issue.record("Expected flow solver cancellation")
+        } catch is CancellationError {}
+    }
+    @Test func istftChecksCancellation() async throws {
+        let head = MingISTFTHead(dim: 8, nFFT: 16, hop: 4)
+        let task = Task {
+            _ = try head(MLXArray.zeros([1, 4, 8]))
+        }
+        task.cancel()
+        do {
+            try await task.value
+            Issue.record("Expected ISTFT cancellation")
+        } catch is CancellationError {}
     }
     @Test func preparedGuidanceMatchesDirectDiT() {
         let config = MingTransformerConfiguration(hiddenSize: 8, depth: 1, numHeads: 2)
@@ -76,6 +103,27 @@ struct MingDenseTests {
         _ = cache.table(headDim: 8, sequenceLength: 5)
         #expect(cache.count == 3)
     }
+    @Test func rotaryCacheBoundsAndEvictsLeastRecentlyUsed() {
+        let cache = MingRotaryCache()
+        for length in 1...MingRotaryCache.capacity {
+            _ = cache.table(headDim: 4, sequenceLength: length)
+        }
+        _ = cache.table(headDim: 4, sequenceLength: 1)
+        _ = cache.table(headDim: 4, sequenceLength: MingRotaryCache.capacity + 1)
+        #expect(cache.count == MingRotaryCache.capacity)
+        #expect(cache.hasTable(headDim: 4, sequenceLength: 1))
+        #expect(!cache.hasTable(headDim: 4, sequenceLength: 2))
+        for length in 1...(MingRotaryCache.capacity + 4) {
+            let cached = cache.table(headDim: 4, sequenceLength: length)
+            let expected = MingRotaryCache().table(headDim: 4, sequenceLength: length)
+            #expect(max(abs(cached.0 - expected.0)).item(Float.self) == 0)
+            #expect(max(abs(cached.1 - expected.1)).item(Float.self) == 0)
+        }
+        for length in (MingRotaryCache.capacity + 5)...(MingRotaryCache.capacity * 2) {
+            _ = cache.table(headDim: 4, sequenceLength: length)
+        }
+        #expect(cache.count == MingRotaryCache.capacity)
+    }
     @Test func aggregatorQuantizedRoundTrip() throws {
         let config = MingTransformerConfiguration(hiddenSize: 64, depth: 1, numHeads: 4)
         let first = MingLatentAggregator(latentDim: 64, outputDim: 64, config: config)
@@ -93,17 +141,17 @@ struct MingDenseTests {
         #expect(max(abs(first(x) - second(x))).item(Float.self) < 1e-6)
     }
     @Test func transformerAudioShapeAndSlidingAttention() throws {
-        let qwen = Qwen2Configuration(hiddenSize: 8, hiddenLayers: 1, intermediateSize: 16,
+        let qwen = MingQwen2Configuration(hiddenSize: 8, hiddenLayers: 1, intermediateSize: 16,
             attentionHeads: 2, rmsNormEps: 1e-6, vocabularySize: 1, kvHeads: 1)
         let backbone = MingAudioBackboneConfiguration(backbone: qwen, inputDim: 4, outputDim: 4,
             hopSize: 4, latentDim: 2, slidingWindow: 3)
         let vae = MingAudioVAE(.init(encoder: backbone, decoder: backbone, sampleRate: 100, patchSize: 2))
         let latent = vae.encode(MLXArray.ones([1, 17]), noise: MLXArray.zeros([1, 3, 2]))
         #expect(latent.shape == [1, 3, 2])
-        let wave = vae.decode(latent)
+        let wave = try vae.decode(latent)
         #expect(wave.shape == [1, 24])
         #expect(all(isFinite(wave)).item(Bool.self))
-        let stack = Qwen2ModelInner(qwen, slidingWindow: 3)
+        let stack = MingQwen2ModelInner(qwen, slidingWindow: 3)
         let weights = Dictionary(uniqueKeysWithValues: stack.parameters().flattened().map { key, value in
             let tensor: MLXArray
             if key.hasSuffix("layernorm.weight") || key == "norm.weight" {
@@ -127,7 +175,24 @@ struct MingDenseTests {
         #expect(max(abs(whole - concatenated(chunks, axis: 1))).item(Float.self) < 3e-4)
 
     }
-    @Test func rawSpeakerMappingAndFrontend() {
+    @Test func campPlusRejects45MillisecondsWithoutTrapping() {
+        #expect(throws: AudioGenerationError.self) {
+            _ = try MingCAMPPlus.features(MLXArray.zeros([720]))
+        }
+    }
+    @Test func campPlusAcceptsExactlySeventeenFeatureFrames() throws {
+        let features = try MingCAMPPlus.features(MLXArray.zeros([2960]))
+        #expect(features.shape == [17, 80])
+        let embedding = MingCAMPPlus()(features[.newAxis])
+        #expect(embedding.shape == [1, 192])
+        #expect(all(isFinite(embedding)).item(Bool.self))
+    }
+    @Test func campPlusRejectsOneFrameBelowSupportedBoundary() {
+        #expect(throws: AudioGenerationError.self) {
+            _ = try MingCAMPPlus.features(MLXArray.zeros([2944]))
+        }
+    }
+    @Test func rawSpeakerMappingAndFrontend() throws {
         let raw = ["onnx::Conv_4423": MLXArray.ones([32, 1, 3, 3]),
                    "onnx::Conv_4462": MLXArray.ones([128, 128, 1]),
                    "xvector.block1.tdnnd1.nonlinear1.batchnorm.weight": MLXArray.ones([128])]
@@ -135,8 +200,8 @@ struct MingDenseTests {
         #expect(clean["head.conv1.weight"]?.shape == [32, 3, 3, 1])
         #expect(clean["blocks.0.layers.0.linear1.weight"]?.shape == [128, 1, 128])
         #expect(clean["blocks.0.layers.0.nonlinear1.0.weight"] != nil)
-        let features = MingCAMPPlus.features(sin(MLXArray(0..<1600).asType(.float32) * 0.2))
-        #expect(features.shape == [8, 80])
+        let features = try MingCAMPPlus.features(sin(MLXArray(0..<2960).asType(.float32) * 0.2))
+        #expect(features.shape == [17, 80])
         #expect(max(abs(features.mean(axis: 0))).item(Float.self) < 1e-4)
     }
     @Test func configVariantsAndMoeRejection() throws {
@@ -161,6 +226,53 @@ struct MingDenseTests {
             _ = try decoder.decode(MingDenseConfiguration.self, from: JSONSerialization.data(withJSONObject: root))
         }
         #expect(TTS.resolveModelType(modelRepo: "inclusionAI/Ming-omni-tts-0.5B") == "dense")
+    }
+
+    @Test func overlappingStreamsSerializeCompleteGeneration() async throws {
+        let tokenizer = MingTestTokenizer()
+        let model = try makeMingTestModel(tokenizer: tokenizer)
+        let parameters = GenerateParameters(maxTokens: 6, temperature: 0.1, seed: 42)
+        let outputs = try await withThrowingTaskGroup(of: [Float].self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    var samples: [Float] = []
+                    for try await event in model.generateStream(
+                        text: "Hello.", voice: nil, refAudio: nil, refText: nil, language: "en",
+                        generationParameters: parameters)
+                    {
+                        if case .audio(let audio) = event {
+                            samples.append(contentsOf: audio.asArray(Float.self))
+                        }
+                    }
+                    return samples
+                }
+            }
+            var results: [[Float]] = []
+            for try await result in group { results.append(result) }
+            return results
+        }
+        #expect(tokenizer.maximumActiveEncodes == 1)
+        #expect(outputs.count == 4)
+        #expect(outputs.allSatisfy { !$0.isEmpty })
+        for output in outputs { #expect(output == outputs[0]) }
+    }
+
+    @Test func cancelledStreamAllowsNextGeneration() async throws {
+        let model = try makeMingTestModel(tokenizer: MingTestTokenizer())
+        let parameters = GenerateParameters(maxTokens: 20, temperature: 0.1, seed: 42)
+        let task = Task {
+            for try await _ in model.generateStream(
+                text: "Hello.", voice: nil, refAudio: nil, refText: nil, language: "en",
+                generationParameters: parameters)
+            {}
+        }
+        task.cancel()
+        _ = try? await task.value
+        let audio = try await model.generate(
+            text: "Hello.", voice: nil, refAudio: nil, refText: nil, language: "en",
+            generationParameters: GenerateParameters(maxTokens: 6, temperature: 0.1, seed: 42))
+        #expect(audio.size > 0)
+        #expect(all(isFinite(audio)).item(Bool.self))
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["MLXAUDIO_ENABLE_NETWORK_TESTS"] == "1"))
@@ -193,4 +305,84 @@ struct MingDenseTests {
         #expect(chunks == (model.configuration.isMing3 ? 2 : 1))
         #expect(samples > model.sampleRate / 2)
     }
+}
+
+
+private func makeMingTestModel(tokenizer: Tokenizers.Tokenizer) throws -> MingDenseModel {
+    let backbone: [String: Any] = [
+        "hidden_size": 8, "num_hidden_layers": 1, "intermediate_size": 16,
+        "num_attention_heads": 2, "num_key_value_heads": 1,
+        "rms_norm_eps": 1e-6, "vocab_size": 1,
+    ]
+    let transformer: [String: Any] = [
+        "hidden_size": 8, "depth": 1, "num_heads": 2,
+        "patch_size": 1, "history_patch_size": 1,
+    ]
+    let root: [String: Any] = [
+        "model_type": "dense", "llm_config": backbone,
+        "audio_tokenizer_config": [
+            "sample_rate": 100, "patch_size": 1,
+            "enc_kwargs": ["backbone": backbone, "input_dim": 4, "latent_dim": 2],
+            "dec_kwargs": ["backbone": backbone, "output_dim": 4, "latent_dim": 2],
+        ],
+        "ditar_config": transformer, "aggregator_config": transformer,
+    ]
+    let configuration = try JSONDecoder().decode(
+        MingDenseConfiguration.self, from: JSONSerialization.data(withJSONObject: root))
+    let model = MingDenseModel(configuration)
+    model.tokenizer = tokenizer
+    model.options.zeroSpeakerEmbedding = true
+    model.options.flowSteps = 2
+    model.options.trimSilence = false
+    return model
+}
+
+private final class MingTestTokenizer: Tokenizers.Tokenizer, @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeEncodes = 0
+    private var peakActiveEncodes = 0
+    var maximumActiveEncodes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return peakActiveEncodes
+    }
+
+    func tokenize(text: String) -> [String] { [text] }
+    func encode(text: String) -> [Int] { encode(text: text, addSpecialTokens: false) }
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        lock.lock()
+        activeEncodes += 1
+        peakActiveEncodes = max(peakActiveEncodes, activeEncodes)
+        lock.unlock()
+        Thread.sleep(forTimeInterval: 0.002)
+        lock.lock()
+        activeEncodes -= 1
+        lock.unlock()
+        return [0]
+    }
+    func decode(tokens: [Int], skipSpecialTokens: Bool) -> String { "" }
+    func convertTokenToId(_ token: String) -> Int? { 0 }
+    func convertIdToToken(_ id: Int) -> String? { "0" }
+    var bosToken: String? { nil }
+    var bosTokenId: Int? { nil }
+    var eosToken: String? { nil }
+    var eosTokenId: Int? { nil }
+    var unknownToken: String? { nil }
+    var unknownTokenId: Int? { nil }
+    func applyChatTemplate(messages: [Message]) throws -> [Int] { [] }
+    func applyChatTemplate(messages: [Message], tools: [ToolSpec]?) throws -> [Int] { [] }
+    func applyChatTemplate(
+        messages: [Message], tools: [ToolSpec]?, additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [] }
+    func applyChatTemplate(messages: [Message], chatTemplate: ChatTemplateArgument) throws -> [Int] { [] }
+    func applyChatTemplate(messages: [Message], chatTemplate: String) throws -> [Int] { [] }
+    func applyChatTemplate(
+        messages: [Message], chatTemplate: ChatTemplateArgument?, addGenerationPrompt: Bool,
+        truncation: Bool, maxLength: Int?, tools: [ToolSpec]?
+    ) throws -> [Int] { [] }
+    func applyChatTemplate(
+        messages: [Message], chatTemplate: ChatTemplateArgument?, addGenerationPrompt: Bool,
+        truncation: Bool, maxLength: Int?, tools: [ToolSpec]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [] }
 }
