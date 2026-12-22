@@ -112,6 +112,27 @@ func irodoriSampleEulerCFG(
     rngSeed: Int,
     params: IrodoriSamplerParams
 ) throws -> MLXArray {
+    try withRandomState(MLXRandom.RandomState(seed: UInt64(rngSeed))) {
+        try irodoriSampleEulerCFGScoped(
+            model: model, textInputIDs: textInputIDs, textMask: textMask,
+            refLatent: refLatent, refMask: refMask,
+            captionInputIDs: captionInputIDs, captionMask: captionMask,
+            latentDim: latentDim, sequenceLength: sequenceLength, params: params)
+    }
+}
+
+private func irodoriSampleEulerCFGScoped(
+    model: IrodoriDiT,
+    textInputIDs: MLXArray,
+    textMask: MLXArray,
+    refLatent: MLXArray?,
+    refMask: MLXArray?,
+    captionInputIDs: MLXArray?,
+    captionMask: MLXArray?,
+    latentDim: Int,
+    sequenceLength: Int,
+    params: IrodoriSamplerParams
+) throws -> MLXArray {
     let useSpk = model.cfg.useSpeakerConditionResolved
     let useCap = model.cfg.useCaptionCondition
     let isDual = useSpk && useCap
@@ -255,7 +276,6 @@ func irodoriSampleEulerCFG(
     }
 
     // ---- initial noise ----
-    MLXRandom.seed(UInt64(rngSeed))
     let initScale: Float = 0.999
     var xT = MLXRandom.normal([batchSize, sequenceLength, latentDim])
     if let tf = params.truncationFactor { xT = xT * tf }

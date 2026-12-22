@@ -283,7 +283,7 @@ public final class OmniVoiceModel: Module, SpeechGenerationModel, @unchecked Sen
 
     // MARK: - Generation
 
-    private func generateAudio(
+    func generateAudio(
         text: String,
         voice: String?,
         refAudio: MLXArray?,
@@ -292,12 +292,29 @@ public final class OmniVoiceModel: Module, SpeechGenerationModel, @unchecked Sen
         ovParameters: OmniVoiceGenerateParameters,
         onStepProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) async throws -> MLXArray {
+        if let seed = ovParameters.seed {
+            return try await withRandomState(MLXRandom.RandomState(seed: seed)) {
+                try await generateAudioScoped(
+                    text: text, voice: voice, refAudio: refAudio, refText: refText,
+                    language: language, ovParameters: ovParameters, onStepProgress: onStepProgress)
+            }
+        }
+        return try await generateAudioScoped(
+            text: text, voice: voice, refAudio: refAudio, refText: refText,
+            language: language, ovParameters: ovParameters, onStepProgress: onStepProgress)
+    }
+
+    private func generateAudioScoped(
+        text: String,
+        voice: String?,
+        refAudio: MLXArray?,
+        refText: String?,
+        language: String?,
+        ovParameters: OmniVoiceGenerateParameters,
+        onStepProgress: (@Sendable (Int, Int) -> Void)?
+    ) async throws -> MLXArray {
         guard let audioTok = audioTokenizer else {
             throw AudioGenerationError.modelNotInitialized("Audio tokenizer not loaded")
-        }
-
-        if let seed = ovParameters.seed {
-            MLXRandom.seed(seed)
         }
 
         // 1. Encode reference audio to tokens if provided

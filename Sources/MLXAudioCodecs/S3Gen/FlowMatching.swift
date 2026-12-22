@@ -655,14 +655,14 @@ class CausalConditionalCFM: Module {
         //   mx.random.seed(0)
         //   self.rand_noise = mx.random.normal((1, MEL_CHANNELS, 50 * 300))
         //
-        // IMPORTANT: We must use seed-based (global state) generation, NOT key-based.
-        // mx.random.seed(0) followed by mx.random.normal() (no explicit key) internally
-        // splits the global key before generating, producing different values than
-        // mx.random.normal(key=mx.random.key(0)). Using the wrong method gives
+        // IMPORTANT: Preserve the seed-then-split sequence, NOT a single key-based draw.
+        // RandomState.next() splits the seeded key before generating, producing different
+        // values than mx.random.normal(key=mx.random.key(0)). Using the wrong method gives
         // completely different starting noise for the ODE solver.
         if !meanflow {
-            MLXRandom.seed(0)
-            self.randNoise = MLXRandom.normal([1, Self.melChannels, 50 * 300])
+            self.randNoise = withRandomState(MLXRandom.RandomState(seed: 0)) {
+                MLXRandom.normal([1, Self.melChannels, 50 * 300])
+            }
             eval(self.randNoise!)
         } else {
             self.randNoise = nil

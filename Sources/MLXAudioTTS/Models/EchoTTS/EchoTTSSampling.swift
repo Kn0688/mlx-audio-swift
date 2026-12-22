@@ -58,10 +58,40 @@ func echoTtsSampleEulerCFGIndependentGuidances(
     speakerKVMinT: Float? = nil,
     sequenceLength: Int = 640
 ) -> MLXArray {
+    withRandomState(MLXRandom.RandomState(seed: UInt64(truncatingIfNeeded: rngSeed))) {
+        echoTtsSampleEulerCFGIndependentGuidancesScoped(
+            model: model, speakerLatent: speakerLatent, speakerMask: speakerMask,
+            textInputIDs: textInputIDs, textMask: textMask, numSteps: numSteps,
+            cfgScaleText: cfgScaleText, cfgScaleSpeaker: cfgScaleSpeaker,
+            cfgMinT: cfgMinT, cfgMaxT: cfgMaxT, truncationFactor: truncationFactor,
+            rescaleK: rescaleK, rescaleSigma: rescaleSigma,
+            speakerKVScale: speakerKVScale, speakerKVMaxLayers: speakerKVMaxLayers,
+            speakerKVMinT: speakerKVMinT, sequenceLength: sequenceLength)
+    }
+}
+
+private func echoTtsSampleEulerCFGIndependentGuidancesScoped(
+    model: EchoDiT,
+    speakerLatent: MLXArray,
+    speakerMask: MLXArray,
+    textInputIDs: MLXArray,
+    textMask: MLXArray,
+    numSteps: Int,
+    cfgScaleText: Float,
+    cfgScaleSpeaker: Float,
+    cfgMinT: Float,
+    cfgMaxT: Float,
+    truncationFactor: Float?,
+    rescaleK: Float?,
+    rescaleSigma: Float?,
+    speakerKVScale: Float?,
+    speakerKVMaxLayers: Int?,
+    speakerKVMinT: Float?,
+    sequenceLength: Int
+) -> MLXArray {
     let batchSize = textInputIDs.shape[0]
     let initScale: Float = 0.999
 
-    seed(UInt64(truncatingIfNeeded: rngSeed))
     let schedule = MLX.linspace(initScale, Float(0), count: numSteps + 1)
 
     let textMaskUncond = MLXArray.zeros(textMask.shape, dtype: .bool)
@@ -164,10 +194,41 @@ func echoTtsSampleBlockwiseEulerCFGIndependentGuidances(
     speakerKVMinT: Float? = nil,
     continuationLatent: MLXArray? = nil
 ) throws -> MLXArray {
+    try withRandomState(MLXRandom.RandomState(seed: UInt64(truncatingIfNeeded: rngSeed))) {
+        try echoTtsSampleBlockwiseEulerCFGIndependentGuidancesScoped(
+            model: model, speakerLatent: speakerLatent, speakerMask: speakerMask,
+            textInputIDs: textInputIDs, textMask: textMask, blockSizes: blockSizes,
+            numSteps: numSteps, cfgScaleText: cfgScaleText, cfgScaleSpeaker: cfgScaleSpeaker,
+            cfgMinT: cfgMinT, cfgMaxT: cfgMaxT, truncationFactor: truncationFactor,
+            rescaleK: rescaleK, rescaleSigma: rescaleSigma,
+            speakerKVScale: speakerKVScale, speakerKVMaxLayers: speakerKVMaxLayers,
+            speakerKVMinT: speakerKVMinT, continuationLatent: continuationLatent)
+    }
+}
+
+private func echoTtsSampleBlockwiseEulerCFGIndependentGuidancesScoped(
+    model: EchoDiT,
+    speakerLatent: MLXArray,
+    speakerMask: MLXArray,
+    textInputIDs: MLXArray,
+    textMask: MLXArray,
+    blockSizes: [Int],
+    numSteps: Int,
+    cfgScaleText: Float,
+    cfgScaleSpeaker: Float,
+    cfgMinT: Float,
+    cfgMaxT: Float,
+    truncationFactor: Float?,
+    rescaleK: Float?,
+    rescaleSigma: Float?,
+    speakerKVScale: Float?,
+    speakerKVMaxLayers: Int?,
+    speakerKVMinT: Float?,
+    continuationLatent: MLXArray?
+) throws -> MLXArray {
     let batchSize = textInputIDs.shape[0]
     let initScale: Float = 0.999
 
-    seed(UInt64(truncatingIfNeeded: rngSeed))
     let schedule = MLX.linspace(initScale, Float(0), count: numSteps + 1)
 
     let textMaskUncond = MLXArray.zeros(textMask.shape, dtype: .bool)

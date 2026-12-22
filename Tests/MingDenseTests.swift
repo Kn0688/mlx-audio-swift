@@ -371,6 +371,54 @@ struct MingDenseTests {
         #expect(all(isFinite(audio)).item(Bool.self))
     }
 
+    @Test func seededGenerationIsTaskLocalAcrossDirectStreamAndConcurrentCalls() async throws {
+        let model = try makeMingTestModel(tokenizer: MingTestTokenizer())
+
+        func generate(seed: UInt64) async throws -> [Float] {
+            try await model.generate(
+                text: "Hello.", voice: nil, refAudio: nil, refText: nil, language: "en",
+                generationParameters: GenerateParameters(maxTokens: 6, temperature: 0.1, seed: seed)
+            ).asArray(Float.self)
+        }
+
+        func generateStream(seed: UInt64) async throws -> [Float] {
+            var samples: [Float] = []
+            for try await event in model.generateStream(
+                text: "Hello.", voice: nil, refAudio: nil, refText: nil, language: "en",
+                generationParameters: GenerateParameters(maxTokens: 6, temperature: 0.1, seed: seed)
+            ) {
+                if case .audio(let audio) = event {
+                    samples.append(contentsOf: audio.asArray(Float.self))
+                }
+            }
+            return samples
+        }
+
+        let direct = try await preservingMingGlobalRandomSequence { try await generate(seed: 42) }
+        let streamed = try await preservingMingGlobalRandomSequence { try await generateStream(seed: 42) }
+        let different = try await generate(seed: 43)
+        #expect(!direct.isEmpty)
+        #expect(direct == streamed)
+        #expect(direct != different)
+
+        let concurrent = try await withThrowingTaskGroup(of: (Int, [Float]).self) { group in
+            for (index, seed) in [UInt64(42), 42, 43, 42].enumerated() {
+                group.addTask { (index, try await generate(seed: seed)) }
+            }
+            var results: [(Int, [Float])] = []
+            for try await result in group { results.append(result) }
+            return results
+        }
+        let ordered = concurrent.sorted { $0.0 < $1.0 }.map(\.1)
+        #expect(ordered.count == 4)
+        if ordered.count == 4 {
+            #expect(ordered[0] == direct)
+            #expect(ordered[1] == direct)
+            #expect(ordered[2] == different)
+            #expect(ordered[3] == direct)
+        }
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["MLXAUDIO_ENABLE_NETWORK_TESTS"] == "1"))
     func checkpointReferenceAndFragmentStreaming() async throws {
         let source = ProcessInfo.processInfo.environment["MLXAUDIO_MING_REPO"]
@@ -403,6 +451,19 @@ struct MingDenseTests {
     }
 }
 
+
+private func preservingMingGlobalRandomSequence<T>(
+    operation: () async throws -> T
+) async rethrows -> T {
+    MLXRandom.seed(0x5EED_CAFE)
+    let baselineBefore = MLXRandom.normal([16]).asArray(Float.self)
+    let baselineAfter = MLXRandom.normal([16]).asArray(Float.self)
+    MLXRandom.seed(0x5EED_CAFE)
+    #expect(MLXRandom.normal([16]).asArray(Float.self) == baselineBefore)
+    let result = try await operation()
+    #expect(MLXRandom.normal([16]).asArray(Float.self) == baselineAfter)
+    return result
+}
 
 private func makeMingTestModel(tokenizer: Tokenizers.Tokenizer) throws -> MingDenseModel {
     let backbone: [String: Any] = [

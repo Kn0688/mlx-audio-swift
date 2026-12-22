@@ -33,7 +33,7 @@ public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sen
     @ModuleInfo(key: "spk_head") var speakerHead: Linear
     var tokenizer: Tokenizers.Tokenizer?
     private var speakerEncoder: MingCAMPPlus?
-    /// Shared because MLXRandom is process-global; recursive so run can capture options under its lock.
+    /// Protects shared options and serializes generation; recursive so run can capture options under its lock.
     private static let generationLock = NSRecursiveLock()
     private var storedOptions = MingSpeechOptions()
     public var options: MingSpeechOptions {
@@ -159,6 +159,17 @@ public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sen
                      parameters: GenerateParameters, emit: ((MLXArray) throws -> Void)? = nil) throws -> MLXArray {
         Self.generationLock.lock()
         defer { Self.generationLock.unlock() }
+        if let seed = parameters.seed {
+            return try withRandomState(MLXRandom.RandomState(seed: seed)) {
+                try runLocked(text: text, voice: voice, refAudio: refAudio, refText: refText,
+                              language: language, parameters: parameters, emit: emit)
+            }
+        }
+        return try runLocked(text: text, voice: voice, refAudio: refAudio, refText: refText,
+                             language: language, parameters: parameters, emit: emit)
+    }
+    private func runLocked(text: String, voice: String?, refAudio: MLXArray?, refText: String?, language: String?,
+                           parameters: GenerateParameters, emit: ((MLXArray) throws -> Void)? = nil) throws -> MLXArray {
         try Task.checkCancellation()
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AudioGenerationError.invalidInput("Ming text is empty") }
         var controls = options
@@ -173,7 +184,6 @@ public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sen
               parameters.temperature >= 0, controls.cfgScale.isFinite, controls.sigma.isFinite, parameters.temperature.isFinite else {
             throw AudioGenerationError.invalidInput("Ming flow settings must be finite and nonnegative; flowSteps and fragmentLength must be positive")
         }
-        if let seed = parameters.seed { MLXRandom.seed(seed) }
         let waveform = try reference(refAudio)
         let speaker = try projectSpeaker(waveform, options: controls)
         let promptLatent = waveform.flatMap { wav in refText == nil ? nil : audio.encode(padPrompt(wav[.newAxis])) }
