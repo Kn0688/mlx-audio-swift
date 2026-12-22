@@ -206,7 +206,7 @@ func echoTtsSampleBlockwiseEulerCFGIndependentGuidances(
     }
 }
 
-private func echoTtsSampleBlockwiseEulerCFGIndependentGuidancesScoped(
+func echoTtsSampleBlockwiseEulerCFGIndependentGuidancesScoped(
     model: EchoDiT,
     speakerLatent: MLXArray,
     speakerMask: MLXArray,

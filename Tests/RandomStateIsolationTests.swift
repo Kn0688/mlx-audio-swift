@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import MLX
+@testable import MLX
 import Tokenizers
 
 @testable import MLXAudioCodecs
@@ -23,7 +23,7 @@ struct RandomStateIsolationTests {
         #expect(result == expected)
     }
 
-    @Test func irodoriSamplingIsSeededWithoutResettingGlobalState() throws {
+    @Test func irodoriSamplingIsSeededWithoutResettingGlobalState() async throws {
         var config = IrodoriDiTConfig()
         config.latentDim = 4
         config.modelDim = 8
@@ -42,16 +42,17 @@ struct RandomStateIsolationTests {
         config.speakerPatchSize = 1
         config.timestepEmbedDim = 8
         config.adalnRank = 4
-        let model = try IrodoriDiT(cfg: config)
+        let model = RandomStateShared(value: try IrodoriDiT(cfg: config))
         var params = IrodoriSamplerParams()
         params.numSteps = 0
         params.cfgScaleText = 0
         params.cfgScaleSpeaker = 0
         params.contextKvCache = false
+        let sharedParams = RandomStateShared(value: params)
 
-        func sample(seed: Int) throws -> MLXArray {
+        @Sendable func sample(seed: Int) throws -> MLXArray {
             try irodoriSampleEulerCFG(
-                model: model,
+                model: model.value,
                 textInputIDs: MLXArray([Int32(1), 2, 3]).reshaped(1, 3),
                 textMask: MLXArray.ones([1, 3], dtype: .bool),
                 refLatent: MLXArray.ones([1, 2, 4]),
@@ -61,7 +62,7 @@ struct RandomStateIsolationTests {
                 latentDim: 4,
                 sequenceLength: 3,
                 rngSeed: seed,
-                params: params
+                params: sharedParams.value
             )
         }
 
@@ -73,18 +74,22 @@ struct RandomStateIsolationTests {
         #expect(first.asArray(Float.self) == legacy.asArray(Float.self))
         #expect(first.asArray(Float.self) == repeated.asArray(Float.self))
         #expect(first.asArray(Float.self) != different.asArray(Float.self))
+
+        let concurrent = try await randomStateConcurrentSamples { try sample(seed: $0) }
+        #expect(concurrent.same == first.asArray(Float.self))
+        #expect(concurrent.different == different.asArray(Float.self))
     }
 
-    @Test func echoSamplingIsSeededWithoutResettingGlobalState() throws {
-        let model = makeRandomStateEchoDiT()
+    @Test func echoSamplingIsSeededWithoutResettingGlobalState() async throws {
+        let model = RandomStateShared(value: makeRandomStateEchoDiT())
         let textInputIDs = MLXArray([Int32(1), 2, 3]).reshaped(1, 3)
         let textMask = MLXArray.ones([1, 3], dtype: .bool)
         let speakerLatent = MLXArray.ones([1, 2, 4])
         let speakerMask = MLXArray.ones([1, 2], dtype: .bool)
 
-        func sample(seed: Int) -> MLXArray {
+        @Sendable func sample(seed: Int) -> MLXArray {
             echoTtsSampleEulerCFGIndependentGuidances(
-                model: model,
+                model: model.value,
                 speakerLatent: speakerLatent,
                 speakerMask: speakerMask,
                 textInputIDs: textInputIDs,
@@ -103,18 +108,22 @@ struct RandomStateIsolationTests {
         #expect(first.asArray(Float.self) == legacy.asArray(Float.self))
         #expect(first.asArray(Float.self) == repeated.asArray(Float.self))
         #expect(first.asArray(Float.self) != different.asArray(Float.self))
+
+        let concurrent = try await randomStateConcurrentSamples { sample(seed: $0) }
+        #expect(concurrent.same == first.asArray(Float.self))
+        #expect(concurrent.different == different.asArray(Float.self))
     }
 
-    @Test func echoBlockwiseSamplingKeepsTheWholeSeededSequenceTaskLocal() throws {
-        let model = makeRandomStateEchoDiT()
+    @Test func echoBlockwiseSamplingKeepsTheWholeSeededSequenceTaskLocal() async throws {
+        let model = RandomStateShared(value: makeRandomStateEchoDiT())
         let textInputIDs = MLXArray([Int32(1), 2, 3]).reshaped(1, 3)
         let textMask = MLXArray.ones([1, 3], dtype: .bool)
         let speakerLatent = MLXArray.ones([1, 2, 4])
         let speakerMask = MLXArray.ones([1, 2], dtype: .bool)
 
-        func sample(seed: Int) throws -> MLXArray {
+        @Sendable func sample(seed: Int) throws -> MLXArray {
             try echoTtsSampleBlockwiseEulerCFGIndependentGuidances(
-                model: model,
+                model: model.value,
                 speakerLatent: speakerLatent,
                 speakerMask: speakerMask,
                 textInputIDs: textInputIDs,
@@ -136,6 +145,57 @@ struct RandomStateIsolationTests {
         #expect(first.asArray(Float.self) == legacy.asArray(Float.self))
         #expect(first.asArray(Float.self) == repeated.asArray(Float.self))
         #expect(first.asArray(Float.self) != different.asArray(Float.self))
+
+        let concurrent = try await randomStateConcurrentSamples { try sample(seed: $0) }
+        #expect(concurrent.same == first.asArray(Float.self))
+        #expect(concurrent.different == different.asArray(Float.self))
+    }
+
+    @Test func echoBlockwiseCancellationBetweenBlocksPreservesGlobalState() async throws {
+        let model = RandomStateShared(value: makeRandomStateEchoDiT())
+        let textInputIDs = MLXArray([Int32(1), 2, 3]).reshaped(1, 3)
+        let textMask = MLXArray.ones([1, 3], dtype: .bool)
+        let speakerLatent = MLXArray.ones([1, 2, 4])
+        let speakerMask = MLXArray.ones([1, 2], dtype: .bool)
+        let probe = RandomStateEchoCancellationProbe(seed: 42)
+
+        await preservingGlobalRandomSequence {
+            let task = Task {
+                do {
+                    _ = try withRandomState(probe) {
+                        try echoTtsSampleBlockwiseEulerCFGIndependentGuidancesScoped(
+                            model: model.value,
+                            speakerLatent: speakerLatent,
+                            speakerMask: speakerMask,
+                            textInputIDs: textInputIDs,
+                            textMask: textMask,
+                            blockSizes: [2, 3],
+                            numSteps: 0,
+                            cfgScaleText: 3,
+                            cfgScaleSpeaker: 8,
+                            cfgMinT: 0.5,
+                            cfgMaxT: 1,
+                            truncationFactor: nil,
+                            rescaleK: nil,
+                            rescaleSigma: nil,
+                            speakerKVScale: nil,
+                            speakerKVMaxLayers: nil,
+                            speakerKVMinT: nil,
+                            continuationLatent: nil
+                        )
+                    }
+                    probe.recordFailure("Blockwise sampling completed without cancellation")
+                } catch is CancellationError {
+                } catch {
+                    probe.recordFailure(String(describing: error))
+                }
+            }
+            probe.setTask(task)
+            await task.value
+        }
+
+        #expect(probe.failure == nil)
+        #expect(probe.drawCount == 1)
     }
 
     @Test func omniVoiceGenerationIsSeededWithoutResettingGlobalState() async throws {
@@ -201,7 +261,7 @@ struct RandomStateIsolationTests {
         }
     }
 
-    @Test func s3GenFixedNoiseMatchesLegacyWithoutResettingGlobalState() throws {
+    @Test func s3GenFixedNoiseMatchesLegacyWithoutResettingGlobalState() async throws {
         func makeDecoder(meanflow: Bool) -> CausalConditionalCFM {
             CausalConditionalCFM(
                 inChannels: 16,
@@ -217,19 +277,33 @@ struct RandomStateIsolationTests {
 
         MLXRandom.seed(randomStateTestGlobalSeed)
         let baselineBefore = MLXRandom.normal([16]).asArray(Float.self)
-        _ = makeDecoder(meanflow: true)
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<4 {
+                group.addTask { _ = makeDecoder(meanflow: true) }
+            }
+        }
         let baselineAfter = MLXRandom.normal([16]).asArray(Float.self)
 
         MLXRandom.seed(randomStateTestGlobalSeed)
         #expect(MLXRandom.normal([16]).asArray(Float.self) == baselineBefore)
-        let first = makeDecoder(meanflow: false)
+        let noises = await withTaskGroup(of: [Float].self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    makeDecoder(meanflow: false).randNoise!.asArray(Float.self)
+                }
+            }
+            var values: [[Float]] = []
+            for await value in group { values.append(value) }
+            return values
+        }
         #expect(MLXRandom.normal([16]).asArray(Float.self) == baselineAfter)
 
-        let second = makeDecoder(meanflow: false)
         MLXRandom.seed(0)
-        let legacy = MLXRandom.normal([1, 80, 50 * 300])
-        #expect(first.randNoise?.asArray(Float.self) == legacy.asArray(Float.self))
-        #expect(first.randNoise?.asArray(Float.self) == second.randNoise?.asArray(Float.self))
+        let legacy = MLXRandom.normal([1, 80, 50 * 300]).asArray(Float.self)
+        #expect(noises.count == 4)
+        for noise in noises {
+            #expect(noise == legacy)
+        }
     }
 }
 
@@ -259,6 +333,26 @@ private func preservingGlobalRandomSequence<T>(
     let result = try await operation()
     #expect(MLXRandom.normal([16]).asArray(Float.self) == baselineAfter)
     return result
+}
+
+private func randomStateConcurrentSamples(
+    operation: @escaping @Sendable (Int) throws -> MLXArray
+) async throws -> (same: [Float], different: [Float]) {
+    let values = try await withThrowingTaskGroup(of: (Int, [Float]).self) { group in
+        for (index, seed) in [42, 42, 43, 42].enumerated() {
+            group.addTask { (index, try operation(seed).asArray(Float.self)) }
+        }
+        var results: [(Int, [Float])] = []
+        for try await result in group { results.append(result) }
+        return results
+    }
+    let ordered = values.sorted { $0.0 < $1.0 }.map(\.1)
+    #expect(ordered.count == 4)
+    guard ordered.count == 4 else { return ([], []) }
+    #expect(ordered[0] == ordered[1])
+    #expect(ordered[0] == ordered[3])
+    #expect(ordered[0] != ordered[2])
+    return (ordered[0], ordered[2])
 }
 
 private func randomStateTestSequence() -> [Float] {
@@ -332,8 +426,51 @@ private func makeRandomStateOmniVoiceModel() throws -> OmniVoiceModel {
     return model
 }
 
+private struct RandomStateShared<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+private final class RandomStateEchoCancellationProbe: MLXRandom.RandomState, @unchecked Sendable {
+    private let lock = NSLock()
+    private let taskInstalled = DispatchSemaphore(value: 0)
+    private var task: Task<Void, Never>?
+    private var draws = 0
+    private var recordedFailure: String?
+
+    var drawCount: Int {
+        lock.withLock { draws }
+    }
+
+    var failure: String? {
+        lock.withLock { recordedFailure }
+    }
+
+    func setTask(_ task: Task<Void, Never>) {
+        lock.withLock { self.task = task }
+        taskInstalled.signal()
+    }
+
+    func recordFailure(_ failure: String) {
+        lock.withLock { recordedFailure = failure }
+    }
+
+    override func next() -> MLXArray {
+        let key = super.next()
+        let isFirstDraw = lock.withLock {
+            draws += 1
+            return draws == 1
+        }
+        if isFirstDraw {
+            taskInstalled.wait()
+            lock.withLock { task }?.cancel()
+        }
+        return key
+    }
+}
+
 private final class RandomStateOmniVoiceProbe: @unchecked Sendable {
     private let lock = NSLock()
+    private let taskInstalled = DispatchSemaphore(value: 0)
     private var task: Task<Void, Never>?
     private var recordedSamples: [Float] = []
     private var recordedFailure: String?
@@ -348,6 +485,7 @@ private final class RandomStateOmniVoiceProbe: @unchecked Sendable {
 
     func setTask(_ task: Task<Void, Never>) {
         lock.withLock { self.task = task }
+        taskInstalled.signal()
     }
 
     func record(_ samples: [Float]) {
@@ -359,6 +497,7 @@ private final class RandomStateOmniVoiceProbe: @unchecked Sendable {
     }
 
     func cancel() {
+        taskInstalled.wait()
         lock.withLock { task }?.cancel()
     }
 }
