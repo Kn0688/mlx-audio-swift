@@ -162,7 +162,10 @@ public final class MingDenseModel: Module, SpeechGenerationModel, @unchecked Sen
         try Task.checkCancellation()
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AudioGenerationError.invalidInput("Ming text is empty") }
         var controls = options
-        if configuration.isMing3, let voice, refAudio == nil, MingText.isVoice(voice) {
+        if configuration.isMing3, let voice, refAudio == nil {
+            guard MingText.isVoice(voice) else {
+                throw AudioGenerationError.invalidInput("Unknown Ming voice: \(voice)")
+            }
             guard controls.instruction == nil else { throw AudioGenerationError.invalidInput("Pass either a Ming voice or an instruction") }
             controls.instruction = MingText.instruction(voice: voice); controls.zeroSpeakerEmbedding = true
         }

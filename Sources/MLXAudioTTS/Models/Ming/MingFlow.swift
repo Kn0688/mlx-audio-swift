@@ -2,6 +2,7 @@ import Foundation
 import MLX
 import MLXFast
 import MLXNN
+import MLXAudioCore
 
 /// Checkpoint-name remapping shared by Ming dense and the Tiny speech stack.
 public func mingSanitizeSpeechWeights(_ weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -246,6 +247,9 @@ public final class MingFlowLoss: Module {
     public func sample(_ condition: MLXArray, history: MLXArray, patchSize: Int,
                        steps: Int = 10, cfg: Float = 2, sigma: Float = 0.25, temperature: Float = 0,
                        noise: MLXArray? = nil, sdeNoise: MLXArray? = nil) throws -> MLXArray {
+        guard steps > 0, patchSize > 0 else {
+            throw AudioGenerationError.invalidInput("Ming flow steps and patchSize must be positive")
+        }
         let dtype: DType = ming3 ? condition.dtype : .float32
         var state = noise ?? (ming3
             ? MLXRandom.normal([condition.dim(0), patchSize, latentDim], dtype: dtype)

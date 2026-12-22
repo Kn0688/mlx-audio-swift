@@ -49,6 +49,31 @@ struct MingDenseTests {
         #expect(max(abs(a - b)).item(Float.self) > 1e-5)
         #expect(mingFlowTimesteps(5).asArray(Float.self) == [0, 0.0625, 0.125, 0.25, 0.5, 1])
     }
+    @Test(arguments: [(steps: 0, patchSize: 1), (steps: -1, patchSize: 1),
+                      (steps: 1, patchSize: 0), (steps: 1, patchSize: -1)])
+    func flowSolverRejectsNonPositiveStepsAndPatchSize(steps: Int, patchSize: Int) {
+        let config = MingTransformerConfiguration(hiddenSize: 8, depth: 1, numHeads: 2)
+        let flow = MingFlowLoss(latentDim: 4, conditionDim: 8, config: config, ming3: true)
+        do {
+            _ = try flow.sample(
+                MLXArray.ones([1, 1, 8]), history: MLXArray.zeros([1, 1, 4]), patchSize: patchSize,
+                steps: steps, noise: MLXArray.ones([1, 1, 4]),
+                sdeNoise: MLXArray.zeros([1, 1, 1, 4]))
+            Issue.record("Expected invalid steps/patchSize to throw")
+        } catch AudioGenerationError.invalidInput {
+        } catch {
+            Issue.record("Expected invalidInput, got \(error)")
+        }
+    }
+    @Test func flowSolverAcceptsMinimumStepsAndPatchSize() throws {
+        let config = MingTransformerConfiguration(hiddenSize: 8, depth: 1, numHeads: 2)
+        let flow = MingFlowLoss(latentDim: 4, conditionDim: 8, config: config, ming3: true)
+        let audio = try flow.sample(
+            MLXArray.ones([1, 1, 8]), history: MLXArray.zeros([1, 1, 4]), patchSize: 1,
+            steps: 1, noise: MLXArray.ones([1, 1, 4]), sdeNoise: MLXArray.zeros([1, 1, 1, 4]))
+        #expect(audio.shape == [1, 1, 4])
+        #expect(all(isFinite(audio)).item(Bool.self))
+    }
     @Test func flowSolverChecksCancellation() async throws {
         let config = MingTransformerConfiguration(hiddenSize: 8, depth: 1, numHeads: 2)
         let flow = MingFlowLoss(latentDim: 4, conditionDim: 8, config: config, ming3: true)
@@ -80,15 +105,22 @@ struct MingDenseTests {
         let dit = MingDiT(latentDim: 4, conditionDim: 8, config: config)
         let condition = sin(MLXArray(0..<8).asType(.float32)).reshaped(1, 1, 8)
         let history = cos(MLXArray(0..<4).asType(.float32)).reshaped(1, 1, 4)
-        let state = MLXArray.ones([1, 1, 4]) * 0.1
-        let time = MLXArray(Float(0.25))
-        let direct = dit.guided(state, time: time, condition: condition, history: history, patchSize: 1)
         let prepared = dit.prepareGuidance(condition: condition, history: history)
-        let reused = dit.guided(state, time: time, prepared: prepared, patchSize: 1)
         #expect(prepared.condition.shape == [2, 1, 8])
         #expect(prepared.history.shape == [2, 1, 8])
-        #expect(max(abs(direct.0 - reused.0)).item(Float.self) < 1e-6)
-        #expect(max(abs(direct.1 - reused.1)).item(Float.self) < 1e-6)
+        for (index, timeValue) in [Float(0), 0.25, 1].enumerated() {
+            let state = sin(MLXArray(0..<4).asType(.float32) * Float(index + 1) * 0.17).reshaped(1, 1, 4)
+            let time = MLXArray(timeValue)
+            let directCondition = dit(
+                state, time: MLXArray([timeValue]), condition: condition, history: history)
+            let directZeroCondition = dit(
+                state, time: MLXArray([timeValue]), condition: MLXArray.zeros(like: condition), history: history)
+            let direct = concatenated([directCondition, directZeroCondition], axis: 0)
+            let parts = direct[0..., (direct.dim(1) - 1)..., 0...].split(parts: 2, axis: 0)
+            let reused = dit.guided(state, time: time, prepared: prepared, patchSize: 1)
+            #expect(max(abs(parts[0] - reused.0)).item(Float.self) < 3e-4)
+            #expect(max(abs(parts[1] - reused.1)).item(Float.self) < 3e-4)
+        }
         let changed = dit.prepareGuidance(condition: condition * 2, history: history)
         #expect(max(abs(prepared.condition - changed.condition)).item(Float.self) > 1e-5)
     }
@@ -228,6 +260,39 @@ struct MingDenseTests {
         #expect(TTS.resolveModelType(modelRepo: "inclusionAI/Ming-omni-tts-0.5B") == "dense")
     }
 
+    @Test func generationRejectsInvalidPresetVoiceBeforeTokenization() async throws {
+        let tokenizer = MingTestTokenizer()
+        let model = try makeMingTestModel(tokenizer: tokenizer)
+        do {
+            _ = try await model.generate(
+                text: "Hello.", voice: "alloy", refAudio: nil, refText: nil, language: "en",
+                generationParameters: GenerateParameters(maxTokens: 6, temperature: 0, seed: 42))
+            Issue.record("Expected an invalid preset voice to throw")
+        } catch AudioGenerationError.invalidInput {
+        } catch {
+            Issue.record("Expected invalidInput, got \(error)")
+        }
+        #expect(tokenizer.totalEncodes == 0)
+    }
+
+    @Test func generationAcceptsValidPresetVoice() async throws {
+        let model = try makeMingTestModel(tokenizer: MingTestTokenizer())
+        let audio = try await model.generate(
+            text: "Hello.", voice: "US_James", refAudio: nil, refText: nil, language: "en",
+            generationParameters: GenerateParameters(maxTokens: 6, temperature: 0, seed: 42))
+        #expect(audio.size > 0)
+        #expect(all(isFinite(audio)).item(Bool.self))
+    }
+
+    @Test func cloningPathDoesNotTreatVoiceAsPreset() async throws {
+        let model = try makeMingTestModel(tokenizer: MingTestTokenizer())
+        let audio = try await model.generate(
+            text: "Hello.", voice: "alloy", refAudio: MLXArray.ones([8]), refText: nil, language: "en",
+            generationParameters: GenerateParameters(maxTokens: 6, temperature: 0, seed: 42))
+        #expect(audio.size > 0)
+        #expect(all(isFinite(audio)).item(Bool.self))
+    }
+
     @Test func overlappingStreamsSerializeCompleteGeneration() async throws {
         let tokenizer = MingTestTokenizer()
         let model = try makeMingTestModel(tokenizer: tokenizer)
@@ -257,20 +322,51 @@ struct MingDenseTests {
         for output in outputs { #expect(output == outputs[0]) }
     }
 
-    @Test func cancelledStreamAllowsNextGeneration() async throws {
-        let model = try makeMingTestModel(tokenizer: MingTestTokenizer())
+    @Test(.timeLimit(.minutes(1))) func inFlightCancellationReleasesGenerationLock() async throws {
+        let gate = MingTestGate()
+        let model = try makeMingTestModel(tokenizer: MingTestTokenizer(gate: gate))
         let parameters = GenerateParameters(maxTokens: 20, temperature: 0.1, seed: 42)
-        let task = Task {
-            for try await _ in model.generateStream(
+        let task = Task { () -> [Float] in
+            var samples: [Float] = []
+            for try await event in model.generateStream(
                 text: "Hello.", voice: nil, refAudio: nil, refText: nil, language: "en",
                 generationParameters: parameters)
-            {}
+            {
+                if case .audio(let audio) = event {
+                    samples.append(contentsOf: audio.asArray(Float.self))
+                }
+            }
+            try Task.checkCancellation()
+            return samples
         }
+        defer {
+            task.cancel()
+            gate.open()
+        }
+        #expect(await waitForMingTestSignal(gate.entered, timeout: .now() + 5))
         task.cancel()
-        _ = try? await task.value
-        let audio = try await model.generate(
-            text: "Hello.", voice: nil, refAudio: nil, refText: nil, language: "en",
-            generationParameters: GenerateParameters(maxTokens: 6, temperature: 0.1, seed: 42))
+        gate.open()
+        do {
+            let samples = try await task.value
+            Issue.record("Cancelled stream completed normally with \(samples.count) samples")
+        } catch is CancellationError {
+        } catch {
+            Issue.record("Expected stream cancellation, got \(error)")
+        }
+        let audio = try await withThrowingTaskGroup(of: MLXArray.self) { group in
+            group.addTask {
+                try await model.generate(
+                    text: "Hello.", voice: nil, refAudio: nil, refText: nil, language: "en",
+                    generationParameters: GenerateParameters(maxTokens: 6, temperature: 0.1, seed: 42))
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(10))
+                throw MingTestError.timeout
+            }
+            guard let audio = try await group.next() else { throw MingTestError.timeout }
+            group.cancelAll()
+            return audio
+        }
         #expect(audio.size > 0)
         #expect(all(isFinite(audio)).item(Bool.self))
     }
@@ -337,22 +433,68 @@ private func makeMingTestModel(tokenizer: Tokenizers.Tokenizer) throws -> MingDe
     return model
 }
 
+private enum MingTestError: Error {
+    case timeout
+}
+
+private final class MingTestGate: @unchecked Sendable {
+    let entered = DispatchSemaphore(value: 0)
+    private let released = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var isArmed = true
+
+    func wait() {
+        lock.lock()
+        let shouldWait = isArmed
+        isArmed = false
+        lock.unlock()
+        guard shouldWait else { return }
+        entered.signal()
+        released.wait()
+    }
+
+    func open() {
+        released.signal()
+    }
+}
+
+private func waitForMingTestSignal(_ signal: DispatchSemaphore, timeout: DispatchTime) async -> Bool {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global().async {
+            continuation.resume(returning: signal.wait(timeout: timeout) == .success)
+        }
+    }
+}
+
 private final class MingTestTokenizer: Tokenizers.Tokenizer, @unchecked Sendable {
     private let lock = NSLock()
+    private let gate: MingTestGate?
     private var activeEncodes = 0
     private var peakActiveEncodes = 0
+    private var encodeCount = 0
     var maximumActiveEncodes: Int {
         lock.lock()
         defer { lock.unlock() }
         return peakActiveEncodes
     }
+    var totalEncodes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return encodeCount
+    }
+
+    init(gate: MingTestGate? = nil) {
+        self.gate = gate
+    }
 
     func tokenize(text: String) -> [String] { [text] }
     func encode(text: String) -> [Int] { encode(text: text, addSpecialTokens: false) }
     func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        gate?.wait()
         lock.lock()
         activeEncodes += 1
         peakActiveEncodes = max(peakActiveEncodes, activeEncodes)
+        encodeCount += 1
         lock.unlock()
         Thread.sleep(forTimeInterval: 0.002)
         lock.lock()
